@@ -32,6 +32,8 @@ For a name-only request, obtain the EIN from nonprofit_search_organizations. Mat
 
 Resolve the intended entity, then use nonprofit_get_organization to separate IRS classifications, BMF context, and extracted financials. Distinguish public charities from private foundations rather than treating every 501(c)(3) as the same organization type. For current exemption questions, verify outside the BMF snapshot. Follow nonprofit_get_filings to inspect coverage and source documents before drawing conclusions about activity or financial health.
 
+Next steps should be found at [Current status checks after filing research](https://github.com/cyanheads/nonprofit-explorer-mcp-server/blob/main/docs/current-eligibility-verification.md).
+
 ### Financial trends and peer comparisons
 
 Select the requested fiscal-year interval across both filing collections. Compare the unfiltered counts and year spans before interpreting an empty interval. A year between the endpoints can still have no return. Label financial comparisons with the period and form.
