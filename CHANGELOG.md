@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-14
+
+Filing histories now show more revenue sources on Forms 990 and 990-EZ and distinguish foundation disbursements from required distributions on Form 990-PF.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-20 · ⚠️ Breaking
 
 Find nonprofit e-files, see the fiscal years on record, and search by full NTEE code.
