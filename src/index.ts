@@ -17,6 +17,7 @@ await createApp({
   resources: [],
   prompts: [],
   skills: 'skills',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * The tool list is fixed at build time — three unconditional registrations, no
    * feature gate, no auth scope, nothing that emits `toolsChanged` — so every
