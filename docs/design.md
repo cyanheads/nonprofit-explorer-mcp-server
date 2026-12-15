@@ -28,7 +28,7 @@ Two upstream endpoints:
 - `GET /search.json` — full-text org search with state/NTEE/subsection filters
 - `GET /organizations/{ein}.json` — full org profile + all filings
 
-Every tool links back to the source Form 990 PDF where available, supporting verifiable journalism and research. Figures come from the extract, with form-specific mappings; 990-PF investment income sums its two reported interest/dividend components only when both exist. Missing figures remain null.
+The profile and filing history link to source PDFs where available. Figures come from the extract. For 990-PF investment income, the server adds interest and dividends only when both components exist. Missing figures remain null. For current exemption and deductibility questions, [check the IRS record](./current-eligibility-verification.md).
 
 ---
 
@@ -210,17 +210,11 @@ errors: [
 
 **Upstream call:** `GET /organizations/{ein}.json`
 
-**Input schema:**
+Both lookups share [einInput](../src/mcp-server/tools/ein-input.ts). Positive integers pass through. Nine-digit strings accept one optional hyphen or whitespace character after the first two digits and surrounding whitespace. Validation precedes conversion so an extra separator fails before any lookup. ProPublica uses the integer as its key. The formatted `strein` retains leading zeros.
 
 ```ts
 z.object({
-  ein: z.union([
-    z.number().int().positive(),
-    z.string().regex(/^\d{2}-?\d{7}$/).describe('EIN as string, with or without hyphen (e.g., "53-0196605" or "530196605")'),
-  ]).describe(
-    'Employer Identification Number. Accepts integer (530196605) or string with optional hyphen ("53-0196605"). ' +
-    'Obtain from nonprofit_search_organizations results. Note: the API strips leading zeros — treat EIN as an integer key.'
-  ),
+  ein: einInput,
 })
 ```
 
@@ -285,7 +279,7 @@ errors: [
     reason: 'not_found',
     code: JsonRpcErrorCode.NotFound,
     when: 'HTTP 404 with error body, or HTTP 200 with id=0, or HTTP 200 with "Unknown Organization" and all fields null — EIN has no real record',
-    recovery: 'Verify the EIN with nonprofit_search_organizations. EINs with leading zeros are stored without them — try the integer value.',
+    recovery: 'Search by name with nonprofit_search_organizations and check the legal name and location before using the returned EIN.',
   },
   {
     reason: 'upstream_error',
@@ -316,12 +310,7 @@ errors: [
 
 ```ts
 z.object({
-  ein: z.union([
-    z.number().int().positive(),
-    z.string().regex(/^\d{2}-?\d{7}$/).describe('EIN as string, with or without hyphen'),
-  ]).describe(
-    'Employer Identification Number. Use nonprofit_search_organizations to resolve an org name to its EIN.'
-  ),
+  ein: einInput,
   from_year: z.number().int().min(1000).max(9999).optional(),
   to_year: z.number().int().min(1000).max(9999).optional(),
 })
@@ -340,6 +329,7 @@ z.object({
     tax_prd_yr: number;           // Fiscal year — NOT the filing date; always show this prominently
     tax_prd: number;              // YYYYMM (month fiscal year ended, e.g., 202306 = June 2023 FY)
     form_type: '990' | '990-EZ' | '990-PF';
+    form_type_note?: string;      // Missing or unrecognized form code. The legacy 990 label is a fallback.
     pdf_url: string | null;       // Source Form 990 PDF — null for some IRS processing batches
     updated: string | null;       // ISO datetime ProPublica last updated this record
     // Core financials
@@ -351,6 +341,16 @@ z.object({
     contributions_and_grants: number | null;  // totcntrbgfts (990), totcntrbs (990-EZ), grscontrgifts (990-PF)
     program_service_revenue: number | null;   // totprgmrevnue (990), prgmservrev (990-EZ), null (990-PF)
     investment_income: number | null;         // invstmntinc (990), othrinvstinc (990-EZ), intrstrvnue + dividndsamt (990-PF, both required)
+    tax_exempt_bond_investment_income: number | null; // 990 txexmptbndsproceeds, VIII 4
+    royalties: number | null;                // 990 royaltsinc, VIII 5
+    net_rental_income: number | null;        // 990 netrntlinc, VIII 6d
+    net_gain_from_asset_sales: number | null; // 990 netgnls VIII 7d, EZ gnsaleofastothr I 5c
+    gaming_gross: number | null;             // grsincgaming, 990 VIII 9a or EZ I 6a
+    gaming_direct_expenses: number | null;   // 990 lessdirgaming, VIII 9b
+    gaming_net: number | null;               // 990 netincgaming, VIII 9c
+    net_inventory_sales: number | null;      // 990 netincsales VIII 10c, EZ grsprft I 7c
+    membership_dues: number | null;          // EZ duesassesmnts, I 3
+    other_revenue: number | null;            // 990 miscrevtot11e VIII 11e, EZ othrevnue I 8
     other_salaries_and_wages: number | null;  // 990 othrsalwages, IX 7A
     payroll_taxes: number | null;             // 990 payrolltx, IX 10A
     professional_fundraising_fees: number | null; // 990 profndraising, IX 11eA
@@ -360,7 +360,11 @@ z.object({
     gaming_and_fundraising_direct_expenses: number | null; // EZ direxpns, I 6c
     gaming_and_fundraising_net: number | null; // EZ netincfndrsng, I 6d
     grants_paid: number | null;               // 990-PF contrpdpbks, Part I line 25 column (a)
-    distributable_amount: number | null;       // 990-PF distribamt, Part X line 7: required amount, not payments
+    charitable_disbursements: number | null;  // 990-PF totexpnsexempt, I 26(d), cash basis
+    minimum_investment_return: number | null; // 990-PF cmpmininvstret, IX 6 / X 6 (older)
+    distributable_amount: number | null;      // 990-PF distribamt, X 7 / XI 7 (older), required amount
+    undistributed_income: number | null;      // 990-PF undistribincyr, XII 6f / XIII 6f (older)
+    prior_years_undistributed_income: boolean | null; // 990-PF undistrinccd, VI-B 2a / VII-B 2a (older)
     fair_market_value_assets: number | null;   // 990-PF fairmrktvalamt, header Item I
     net_investment_income: number | null;      // 990-PF netinvstinc, Part I line 27b
     // Program expense ratio — always null against ProPublica (see Decision 3)
@@ -404,7 +408,9 @@ Year bounds apply to `tax_prd_yr` in both collections and are echoed with null f
 
 For a real organization with no returns in either upstream array, both tools share a notice derived from IRS BMF filing requirements. Code 02 supports a 990-N explanation; code 06 identifies the church exemption, and code 13 retains the published religious-organization exemption. Unknown codes and missing values remain distinct. Affiliation and group exemption alone do not establish inclusion in a group return. The notice contextualizes availability without asserting why a particular filing is missing, noncompliance, or that the organization never filed.
 
-Per-form invariant notes render once with explicit scope; every selected filing retains its financial values, source fields, null meanings, and links. 990-EZ lines 6c–6d combine gaming and fundraising, so they have separate outputs from full-990 event-only expenses and net income. No functional allocation or ratio is inferred.
+Per-form notes render once with explicit scope. Each filing retains its financial values, source fields, null meanings and links. The server preserves reported totals even when extracted lines do not reconcile. Form 990-EZ lines 6a and 6b give separate gross amounts for gaming and events. Lines 6c and 6d combine them, so neither activity’s net can be isolated.
+
+The [2021 Form 990-PF](https://www.irs.gov/pub/irs-prior/f990pf--2021.pdf) uses the newer numbering while the [2021 SOI dictionary](https://www.irs.gov/pub/irs-soi/21eofinextractdoc.xlsx) still uses the [older layout](https://www.irs.gov/pub/irs-prior/f990pf--2020.pdf). Cite both layouts because the tax period alone cannot establish which applies. Only `Y` and `N` establish the prior-years flag. Keep grants per books separate from cash disbursements and the required amount. The extract cannot establish payout compliance.
 
 **Error contract:**
 
@@ -414,7 +420,7 @@ errors: [
     reason: 'not_found',
     code: JsonRpcErrorCode.NotFound,
     when: 'No organization exists for the given EIN',
-    recovery: 'Verify the EIN with nonprofit_search_organizations. Use the integer EIN value (leading zeros stripped).',
+    recovery: 'Search by name with nonprofit_search_organizations and check the legal name and location before using the returned EIN.',
   },
   {
     reason: 'upstream_error',

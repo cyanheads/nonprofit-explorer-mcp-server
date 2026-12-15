@@ -428,6 +428,23 @@ describe('form-specific financial wire data', () => {
                 dividndsamt: 0,
                 contrpdpbks: 0,
                 distribamt: 0,
+                totexpnsexempt: 0,
+                cmpmininvstret: 0,
+                undistribincyr: 0,
+                undistrinccd: 'N',
+                txexmptbndsproceeds: 0,
+                royaltsinc: 0,
+                netrntlinc: 0,
+                netgnls: 0,
+                gnsaleofastothr: 0,
+                grsincgaming: 0,
+                lessdirgaming: 0,
+                netincgaming: 0,
+                netincsales: 0,
+                grsprft: 0,
+                duesassesmnts: 0,
+                miscrevtot11e: 0,
+                othrevnue: 0,
                 fairmrktvalamt: 0,
                 netinvstinc: 0,
               },
@@ -444,6 +461,20 @@ describe('form-specific financial wire data', () => {
             investment_income: 0,
             grants_paid: formtype === 2 ? 0 : null,
             distributable_amount: formtype === 2 ? 0 : null,
+            charitable_disbursements: formtype === 2 ? 0 : null,
+            minimum_investment_return: formtype === 2 ? 0 : null,
+            undistributed_income: formtype === 2 ? 0 : null,
+            prior_years_undistributed_income: formtype === 2 ? false : null,
+            tax_exempt_bond_investment_income: formtype === 0 ? 0 : null,
+            royalties: formtype === 0 ? 0 : null,
+            net_rental_income: formtype === 0 ? 0 : null,
+            net_gain_from_asset_sales: formtype === 2 ? null : 0,
+            gaming_gross: formtype === 2 ? null : 0,
+            gaming_direct_expenses: formtype === 0 ? 0 : null,
+            gaming_net: formtype === 0 ? 0 : null,
+            net_inventory_sales: formtype === 2 ? null : 0,
+            membership_dues: formtype === 1 ? 0 : null,
+            other_revenue: formtype === 2 ? null : 0,
             fair_market_value_assets: formtype === 2 ? 0 : null,
             net_investment_income: formtype === 2 ? 0 : null,
           },
@@ -456,6 +487,9 @@ describe('form-specific financial wire data', () => {
       expect(text).toContain('**Net Assets (EoY):** $0');
       expect(text).toContain('**Contributions & Grants:** $0');
       expect(text).toContain('**Investment Income:** $0');
+      expect(text).toContain(
+        formtype === 2 ? '**Prior Years’ Undistributed Income:** No' : '**Gaming Gross:** $0',
+      );
       expect(text).toContain(
         formtype === 2
           ? '**Grants Paid (Part I line 25 column (a)):** $0'
@@ -477,6 +511,11 @@ describe('form-specific financial wire data', () => {
     prgmservrev: 43106,
     invstmntinc: 106,
     othrinvstinc: 9178,
+    gnsaleofastothr: -19,
+    grsincgaming: 6593,
+    grsprft: 4348,
+    duesassesmnts: 21845,
+    othrevnue: 21,
   };
   const pf = {
     formtype: 2,
@@ -495,6 +534,10 @@ describe('form-specific financial wire data', () => {
     dividndsamt: 3,
     contrpdpbks: 7200556970,
     distribamt: 159411117,
+    totexpnsexempt: 7793604635,
+    cmpmininvstret: 7592443,
+    undistribincyr: 0,
+    undistrinccd: 'N',
     fairmrktvalamt: 76951451400,
     netinvstinc: 3210658,
   };
@@ -519,6 +562,10 @@ describe('form-specific financial wire data', () => {
           investment_income: 5,
           grants_paid: 7200556970,
           distributable_amount: 159411117,
+          charitable_disbursements: 7793604635,
+          minimum_investment_return: 7592443,
+          undistributed_income: 0,
+          prior_years_undistributed_income: false,
           fair_market_value_assets: 76951451400,
           net_investment_income: 3210658,
         },
@@ -528,12 +575,26 @@ describe('form-specific financial wire data', () => {
           contributions_and_grants: 9405,
           program_service_revenue: 43106,
           investment_income: 9178,
+          net_gain_from_asset_sales: -19,
+          gaming_gross: 6593,
+          net_inventory_sales: 4348,
+          membership_dues: 21845,
+          other_revenue: 21,
           grants_paid: null,
         },
         { form_type: '990', grants_paid: null },
       ],
     });
     const text = JSON.stringify(filings.content);
+    expect(text).toContain('**Charitable Disbursements:** $7,793,604,635');
+    expect(text).toContain('**Minimum Investment Return:** $7,592,443');
+    expect(text).toContain('**Undistributed Income:** $0');
+    expect(text).toContain('**Prior Years’ Undistributed Income:** No');
+    expect(text).toContain('**Net Gain from Asset Sales:** $-19');
+    expect(text).toContain('**Gaming Gross:** $6,593');
+    expect(text).toContain('**Net Inventory Sales:** $4,348');
+    expect(text).toContain('**Membership Dues:** $21,845');
+    expect(text).toContain('**Other Revenue:** $21');
     for (const amount of [
       '70,420,596,215',
       '469,055',
@@ -1073,6 +1134,70 @@ describe('NonprofitExplorerService.search — pagination boundaries', () => {
   }, 15_000);
 });
 
+describe('EIN lookup', () => {
+  it.each([
+    { tool: nonprofitGetOrganization, ein: 42103580 },
+    { tool: nonprofitGetOrganization, ein: '042103580' },
+    { tool: nonprofitGetOrganization, ein: '04-2103580' },
+    { tool: nonprofitGetOrganization, ein: ' 04-2103580 ' },
+    { tool: nonprofitGetOrganization, ein: ' 042103580\n' },
+    { tool: nonprofitGetOrganization, ein: '04\t2103580' },
+    { tool: nonprofitGetOrganization, ein: '04\u00a02103580' },
+    { tool: nonprofitGetOrganization, ein: ' 04 2103580 ' },
+    { tool: nonprofitGetFilings, ein: ' 04 2103580 ' },
+  ])('$tool.name preserves the integer key and formatted EIN for $ein', async ({ tool, ein }) => {
+    http.route({
+      match: ORG_URL,
+      respond: () => Response.json({ organization: { id: 42103580, name: 'Harvard' } }),
+    });
+    const result = await runToolContract(tool, { ein });
+    expect(http.calls.map((c) => new URL(c.request.url).pathname)).toEqual([
+      '/nonprofits/api/v2/organizations/42103580.json',
+    ]);
+    expect(result.structuredContent).toMatchObject({ ein: 42103580, strein: '04-2103580' });
+    expect(JSON.stringify(result.content)).toContain('04-2103580 (42103580)');
+  });
+
+  it.each([
+    '13--3433452',
+    '13  3433452',
+    '13- 3433452',
+    '1 33433452',
+    '13343345',
+    '1334334520',
+    '13 343345x',
+    '',
+  ])('rejects malformed EIN %j before requesting an organization', async (ein) => {
+    const result = await runToolContract(nonprofitGetFilings, { ein });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  describe.each([nonprofitGetOrganization, nonprofitGetFilings])('$name', (tool) => {
+    it('explains the accepted formats on both surfaces without fetching', async () => {
+      const result = await runToolContract(tool, { ein: '13  3433452' });
+      const message = 'EIN must be 9 digits, e.g. 13-3433452, 133433452, or 13 3433452';
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining(message),
+          data: {
+            reason: 'invalid_arguments',
+            recovery: { hint: expect.stringContaining(message) },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain(message);
+      expect(JSON.stringify(result.content)).toContain('invalid_arguments');
+      expect(http.calls).toHaveLength(0);
+    });
+  });
+});
+
 describe('NonprofitExplorerService.getOrganization — not-found patterns', () => {
   it('classifies HTTP 404 with an error body as not_found (pattern 1)', async () => {
     http.route({
@@ -1129,10 +1254,8 @@ describe('NonprofitExplorerService.getOrganization — not-found patterns', () =
 
 describe('service-originated errors reaching the client', () => {
   /**
-   * `getOrganization()` is shared by two tools whose `not_found` recovery text differs.
-   * The service throws only `reason: 'not_found'`; the framework fills the hint from the
-   * calling tool's own contract, so each tool must receive its own declared hint from the
-   * same service throw site.
+   * The service throws only `reason: 'not_found'`. Both tools should suggest a fresh
+   * search because trying another format for the same key repeats the failed request.
    */
   it.each([
     ['nonprofit_get_organization', nonprofitGetOrganization],
@@ -1145,6 +1268,9 @@ describe('service-originated errors reaching the client', () => {
     const result = await runToolContract(definition, { ein: 100000001 });
 
     const declared = declaredRecovery(definition, 'not_found');
+    expect(declared).toContain('nonprofit_search_organizations');
+    expect(declared).toContain('name');
+    expect(declared).not.toContain('integer');
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: {

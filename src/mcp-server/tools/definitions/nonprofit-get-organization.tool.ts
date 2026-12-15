@@ -6,8 +6,10 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { einInput } from '@/mcp-server/tools/ein-input.js';
 import {
   compareTaxPeriods,
+  formTypeLabel,
   returnFormLabel,
 } from '@/services/nonprofit-explorer/filing-history.js';
 import {
@@ -31,13 +33,6 @@ const NOT_CLASSIFIED = 'Not classified';
 
 /** Render a nullable USD amount, naming why it is absent rather than omitting the line. */
 const money = (n: number | null, absent: string = NOT_EXTRACTED) => (n == null ? absent : USD(n));
-
-/** Map formtype integer to form label. */
-function formTypeLabel(ft: number | undefined): '990' | '990-EZ' | '990-PF' {
-  if (ft === 1) return '990-EZ';
-  if (ft === 2) return '990-PF';
-  return '990';
-}
 
 /**
  * IRS Exempt Organizations Business Master File code tables, per the published EO BMF
@@ -99,23 +94,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
-    ein: z
-      .union([
-        z
-          .number()
-          .int()
-          .positive()
-          .describe(
-            'EIN as integer (e.g., 530196605). Leading zeros are stripped — treat EIN as an integer key.',
-          ),
-        z
-          .string()
-          .regex(/^\d{2}-?\d{7}$/)
-          .describe('EIN as string, with or without hyphen (e.g., "53-0196605" or "530196605").'),
-      ])
-      .describe(
-        'Employer Identification Number. Accepts integer (530196605) or string with optional hyphen ("53-0196605"). Obtain from nonprofit_search_organizations results.',
-      ),
+    ein: einInput,
   }),
 
   output: z.object({
@@ -339,7 +318,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       thrownBy: 'service',
       when: 'The EIN does not correspond to a known organization in the Nonprofit Explorer database',
       recovery:
-        'Verify the EIN with nonprofit_search_organizations. EINs with leading zeros are stored without them — try the integer value.',
+        'Search by name with nonprofit_search_organizations and check the legal name and location before using the returned EIN.',
     },
     {
       reason: 'upstream_error',
@@ -373,7 +352,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     const latestFiling = latest
       ? {
           tax_prd_yr: latest.tax_prd_yr ?? 0,
-          form_type: formTypeLabel(latest.formtype),
+          form_type: formTypeLabel(latest.formtype) ?? '990',
           total_revenue: latest.totrevenue ?? null,
           total_expenses: latest.totfuncexpns ?? null,
           total_assets: latest.totassetsend ?? null,

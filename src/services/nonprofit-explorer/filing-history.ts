@@ -25,11 +25,13 @@ export function returnFormLabel(filing: RawFiling | RawPdfOnlyFiling): string | 
     if (label === '990PF' || label === '990-PF') return '990-PF';
     return label;
   }
-  return filing.formtype === 0
-    ? '990'
-    : filing.formtype === 1
-      ? '990-EZ'
-      : filing.formtype === 2
-        ? '990-PF'
-        : null;
+  return formTypeLabel(filing.formtype);
+}
+
+/** Resolve a numeric form code without inferring the form from missing metadata. */
+export function formTypeLabel(code: number | undefined): '990' | '990-EZ' | '990-PF' | null {
+  if (code === 0) return '990';
+  if (code === 1) return '990-EZ';
+  if (code === 2) return '990-PF';
+  return null;
 }

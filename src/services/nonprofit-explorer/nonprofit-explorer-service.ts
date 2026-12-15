@@ -326,10 +326,9 @@ const STATE_NAMES: ReadonlyMap<string, string> = new Map(
   ).map(([name, code]) => [name.toUpperCase(), code]),
 );
 
-/** Normalize an EIN input (number or string with/without hyphen) to an integer. */
+/** Convert a validated EIN to ProPublica's integer key. */
 export function normalizeEin(ein: number | string): number {
-  if (typeof ein === 'number') return ein;
-  return parseInt(ein.replace('-', ''), 10);
+  return typeof ein === 'number' ? ein : Number(ein.trim().replace(/[-\s]/, ''));
 }
 
 /**

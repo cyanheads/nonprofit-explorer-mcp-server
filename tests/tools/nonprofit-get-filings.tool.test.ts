@@ -28,6 +28,20 @@ const makeFiling = (overrides: Partial<Filing> = {}): Filing => ({
   contributions_and_grants: 2_500_000,
   program_service_revenue: 400_000,
   investment_income: 100_000,
+  tax_exempt_bond_investment_income: null,
+  royalties: null,
+  net_rental_income: null,
+  net_gain_from_asset_sales: null,
+  gaming_gross: null,
+  gaming_direct_expenses: null,
+  gaming_net: null,
+  net_inventory_sales: null,
+  membership_dues: null,
+  other_revenue: null,
+  charitable_disbursements: null,
+  minimum_investment_return: null,
+  undistributed_income: null,
+  prior_years_undistributed_income: null,
   other_salaries_and_wages: null,
   payroll_taxes: null,
   professional_fundraising_fees: null,
@@ -151,6 +165,232 @@ const mockSingleFiling = (filing: object) => {
 };
 
 describe('nonprofitGetFilings', () => {
+  it('retains the reported total even when extracted EZ lines do not reconcile', async () => {
+    mockSingleFiling({
+      formtype: 1,
+      totrevenue: 47_139,
+      totcntrbs: 10,
+      grsincgaming: 6593,
+      grsrevnuefndrsng: 13_625,
+      direxpns: 14_021,
+      netincfndrsng: 6197,
+    });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        {
+          total_revenue: 47_139,
+          fundraising_events_gross: 13_625,
+          fundraising_events_net: null,
+          gaming_and_fundraising_net: 6197,
+        },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('**Revenue:** $47,139');
+    expect(text).toContain('**Gaming and Fundraising Net:** $6,197');
+  });
+
+  it('keeps reported 990 losses and ignores misleading EZ and PF fields', async () => {
+    mockSingleFiling({
+      formtype: 0,
+      txexmptbndsproceeds: 11,
+      royaltsinc: 12,
+      netrntlinc: -13,
+      netgnls: 1_350_099_397,
+      gnsaleofastothr: 14,
+      grsincgaming: 8_595_682,
+      lessdirgaming: 8_323_532,
+      netincgaming: 272_150,
+      netincsales: 553_205,
+      grsprft: 16,
+      duesassesmnts: 17,
+      miscrevtot11e: 18_108,
+      othrevnue: 19,
+      undistrinccd: 'Y',
+    });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        {
+          total_revenue: null,
+          tax_exempt_bond_investment_income: 11,
+          royalties: 12,
+          net_rental_income: -13,
+          net_gain_from_asset_sales: 1_350_099_397,
+          gaming_gross: 8_595_682,
+          gaming_direct_expenses: 8_323_532,
+          gaming_net: 272_150,
+          net_inventory_sales: 553_205,
+          membership_dues: null,
+          other_revenue: 18_108,
+          prior_years_undistributed_income: null,
+        },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    for (const line of [
+      'Tax-Exempt Bond Investment Income:** $11',
+      'Royalties:** $12',
+      'Net Rental Income:** $-13',
+      'Net Gain from Asset Sales:** $1,350,099,397',
+      'Gaming Gross:** $8,595,682',
+      'Gaming Direct Expenses:** $8,323,532',
+      'Gaming Net:** $272,150',
+      'Net Inventory Sales:** $553,205',
+      'Membership Dues:** Not applicable for 990',
+      'Other Revenue:** $18,108',
+      'Gaming and Fundraising Net:** Not applicable for 990',
+    ])
+      expect(text).toContain(`**${line}`);
+  });
+
+  it('does not borrow 990 lines or reconstruct gaming net for a sparse EZ', async () => {
+    mockSingleFiling({
+      formtype: 1,
+      netgnls: 1,
+      netincsales: 2,
+      miscrevtot11e: 3,
+      grsincgaming: 6593,
+      lessdirgaming: 4,
+      netincgaming: 5,
+      netincfndrsng: 6197,
+      duesassesmnts: null,
+    });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        {
+          gaming_gross: 6593,
+          gaming_direct_expenses: null,
+          gaming_net: null,
+          gaming_and_fundraising_net: 6197,
+          net_gain_from_asset_sales: null,
+          net_inventory_sales: null,
+          other_revenue: null,
+          membership_dues: null,
+        },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('**Gaming Net:** Not applicable for 990-EZ');
+    expect(text).toContain('**Gaming Direct Expenses:** Not applicable for 990-EZ');
+    expect(text).toContain('**Membership Dues:** Not extracted');
+    expect(text).toContain('**Other Revenue:** Not extracted');
+  });
+
+  it('distinguishes PF disbursements, requirements and prior-year reports', async () => {
+    mockSingleFiling({
+      formtype: 2,
+      tax_prd_yr: 2014,
+      tax_prd: 201412,
+      contrpdpbks: 773_790,
+      distribamt: 1_046_970,
+      totexpnsexempt: 808_222,
+      cmpmininvstret: 1_054_645,
+      undistribincyr: 998,
+      undistrinccd: 'Y',
+    });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        {
+          grants_paid: 773_790,
+          distributable_amount: 1_046_970,
+          charitable_disbursements: 808_222,
+          minimum_investment_return: 1_054_645,
+          undistributed_income: 998,
+          prior_years_undistributed_income: true,
+        },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('**Prior Years’ Undistributed Income:** Yes');
+    expect(text).toContain('**Charitable Disbursements:** $808,222');
+    expect(text).toContain('**Undistributed Income:** $998');
+    expect(text).toContain('**Gaming Gross:** Not applicable for 990-PF');
+    expect(text).toContain('I 26(d)');
+    for (const citation of ['IX 6 / X 6', 'X 7 / XI 7', 'XII 6f / XIII 6f', 'VI-B 2a / VII-B 2a'])
+      expect(text).toContain(citation);
+  });
+
+  it.each([{}, { undistrinccd: null }, { undistrinccd: 'y' }, { undistrinccd: 'unknown' }])(
+    'keeps sparse PF fields and unrecognized flags unknown (%j)',
+    async (fields) => {
+      mockSingleFiling({ formtype: 2, ...fields, distribamt: 33, totexpnsexempt: null });
+      const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+      expect(result.structuredContent).toMatchObject({
+        filings: [
+          {
+            charitable_disbursements: null,
+            minimum_investment_return: null,
+            undistributed_income: null,
+            prior_years_undistributed_income: null,
+          },
+        ],
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('**Charitable Disbursements:** Not extracted');
+      expect(text).toContain('**Prior Years’ Undistributed Income:** Unknown');
+    },
+  );
+
+  it.each([undefined, 99])(
+    'does not source additional lines from a fallback label (%s)',
+    async (formtype) => {
+      mockSingleFiling({ formtype, royaltsinc: 10, grsincgaming: 20, undistrinccd: 'N' });
+      const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+      const note =
+        'Unknown form type. The 990 label is a fallback. Form-specific figures may be unavailable.';
+      expect(result.structuredContent).toMatchObject({
+        filings: [
+          {
+            form_type_note: note,
+            royalties: null,
+            gaming_gross: null,
+            prior_years_undistributed_income: null,
+          },
+        ],
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain(note);
+      expect(text).toContain('**Royalties:** Unknown form type');
+      expect(text).toContain('Prior Years’ Undistributed Income:** Unknown form type');
+      expect(text).not.toContain('## Notes applying to every 990');
+      expect(text).not.toContain('see notes for this form');
+      expect(text).not.toContain('Part VIII reports');
+      expect(text).toContain('**Total (compnsatncurrofcr):** Unknown form type');
+      expect(text).toContain('If the return is Form 990');
+      expect(result.structuredContent).toMatchObject({
+        filings: [
+          {
+            executive_compensation: { note: expect.stringContaining('If the return is Form 990') },
+          },
+        ],
+      });
+    },
+  );
+
+  it('limits 990 notes to confirmed returns in a mixed history', async () => {
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      getOrganization: vi.fn().mockResolvedValue({
+        organization: { ein: 530196605 },
+        filings_with_data: [
+          { tax_prd_yr: 2023, compnsatncurrofcr: 10, royaltsinc: 13 },
+          { tax_prd_yr: 2022, formtype: 0, royaltsinc: 14 },
+        ],
+      }),
+    } as unknown as svcModule.NonprofitExplorerService);
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [{ royalties: null, executive_compensation: { amount: 10 } }, { royalties: 14 }],
+    });
+    const text = renderText(result.content);
+    expect(text.split('\n')).toContain('**Total (compnsatncurrofcr):** $10');
+    expect(text.match(/Part VIII reports/g)).toHaveLength(1);
+    expect(text).toContain('excluding fallback labels');
+  });
+
   it('preserves zero supported-form compensation and missing amounts', async () => {
     mockSingleFiling({ formtype: 0, compnsatncurrofcr: 0 });
     const result = await nonprofitGetFilings.handler(
@@ -500,6 +740,12 @@ describe('nonprofitGetFilings', () => {
     expect(text.match(/## Notes applying to every /g)).toHaveLength(3);
     expect(text.match(/Read Part IV/g)).toHaveLength(1);
     expect(text.match(/Both components must be extracted/g)).toHaveLength(1);
+    expect(text.match(/VI-B 2a \/ VII-B 2a/g)).toHaveLength(1);
+    expect(text.match(/VIII 9a/g)).toHaveLength(1);
+    expect(text.match(/I 6a/g)).toHaveLength(1);
+    expect(text).not.toContain('Unknown form type');
+    expect(text).toContain('**Gaming Gross:** Not extracted');
+    expect(text).toContain('Prior Years’ Undistributed Income:** Not applicable for 990-EZ');
     expect(text.match(/### Program Expense Ratio/g)).toHaveLength(6);
     expect(text).toContain(
       'Grants Paid; Distributable Amount; Fair-Market-Value Assets; Net Investment Income:** Not applicable for 990-EZ',
@@ -908,7 +1154,7 @@ describe('nonprofitGetFilings', () => {
 
     /**
      * Contributions exist on each form. A missing PF contribution is unextracted;
-     * only program-service revenue is inapplicable on that form.
+     * program-service revenue is inapplicable on that form.
      */
     const text = renderText(nonprofitGetFilings.format!(result));
     const pfSection = text.slice(text.indexOf('## FY 2020'));
@@ -998,8 +1244,7 @@ describe('nonprofitGetFilings', () => {
   });
 
   /**
-   * Only program-service revenue is inapplicable on 990-PF; the other revenue
-   * fields can be absent from the extract without being inapplicable.
+   * Contributions and investment income can be absent from the PF extract.
    */
   it('format distinguishes 990-PF inapplicable fields from unextracted ones', () => {
     const pf = renderText(

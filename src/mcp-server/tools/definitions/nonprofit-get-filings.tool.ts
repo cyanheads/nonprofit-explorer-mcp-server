@@ -6,14 +6,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { einInput } from '@/mcp-server/tools/ein-input.js';
 import { compareTaxPeriods } from '@/services/nonprofit-explorer/filing-history.js';
 import { emptyHistoryNotice } from '@/services/nonprofit-explorer/filing-requirements.js';
+import { mapFiling } from '@/services/nonprofit-explorer/map-filing.js';
 import {
   formatEin,
   getNonprofitExplorerService,
   normalizeEin,
 } from '@/services/nonprofit-explorer/nonprofit-explorer-service.js';
-import type { RawFiling } from '@/services/nonprofit-explorer/types.js';
 
 const USD = (n: number) => `$${n.toLocaleString()}`;
 const PCT = (n: number) => `${(n * 100).toFixed(1)}%`;
@@ -63,51 +64,6 @@ const notApplicableFor = (formType: string) => `Not applicable for ${formType}`;
 /** Render a nullable USD amount, naming why it is absent rather than omitting the line. */
 const money = (n: number | null, absent: string = NOT_EXTRACTED) => (n == null ? absent : USD(n));
 
-/** Map formtype integer to form label. */
-function formTypeLabel(ft: number | undefined): '990' | '990-EZ' | '990-PF' {
-  if (ft === 1) return '990-EZ';
-  if (ft === 2) return '990-PF';
-  return '990';
-}
-
-/**
- * Build the executive-compensation summary. The form type picks the source field;
- * `amount` is null when the extract omits it.
- */
-function buildExecComp(filing: RawFiling): {
-  amount: number | null;
-  field_name: 'compnsatncurrofcr' | 'compofficers' | null;
-  form_type: '990' | '990-EZ' | '990-PF';
-  note: string;
-} {
-  if (filing.formtype === 2) {
-    // 990-PF: compofficers (may be null/absent in the extract)
-    return {
-      amount: filing.compofficers ?? null,
-      field_name: 'compofficers',
-      form_type: '990-PF',
-      note: '990-PF: compensation of officers, directors, trustees.',
-    };
-  }
-
-  if (filing.formtype === 1) {
-    return {
-      amount: null,
-      field_name: null,
-      form_type: '990-EZ',
-      note: '990-EZ officer compensation is not extracted by this data source. Read Part IV of the source PDF for officer detail.',
-    };
-  }
-
-  // Form 990: compnsatncurrofcr
-  return {
-    amount: filing.compnsatncurrofcr ?? null,
-    field_name: 'compnsatncurrofcr',
-    form_type: formTypeLabel(filing.formtype),
-    note: '990: total compensation of current officers, directors, trustees, and key employees. Read Part VII and, when applicable, Schedule J of the source return for per-officer compensation.',
-  };
-}
-
 export const nonprofitGetFilings = tool('nonprofit_get_filings', {
   title: 'Get Nonprofit Filings',
   description:
@@ -115,23 +71,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
-    ein: z
-      .union([
-        z
-          .number()
-          .int()
-          .positive()
-          .describe(
-            'EIN as integer (e.g., 530196605). Leading zeros are stripped — treat EIN as an integer key.',
-          ),
-        z
-          .string()
-          .regex(/^\d{2}-?\d{7}$/)
-          .describe('EIN as string, with or without hyphen (e.g., "53-0196605" or "530196605").'),
-      ])
-      .describe(
-        'Employer Identification Number. Use nonprofit_search_organizations to resolve an org name to its EIN.',
-      ),
+    ein: einInput,
     from_year: fiscalYear
       .optional()
       .describe(
@@ -173,6 +113,12 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
                 'YYYYMM month the fiscal year ended (e.g., 202306 = June 2023 fiscal year end).',
               ),
             form_type: z.enum(['990', '990-EZ', '990-PF']).describe('IRS form type filed.'),
+            form_type_note: z
+              .string()
+              .optional()
+              .describe(
+                'Present only when a missing or unknown form code leaves 990 as a display fallback.',
+              ),
             pdf_url: z
               .string()
               .nullable()
@@ -224,6 +170,66 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               .nullable()
               .describe(
                 'Investment income in USD: invstmntinc (990), othrinvstinc (990-EZ), or intrstrvnue plus dividndsamt (990-PF Part I column (a), lines 3–4: savings interest plus dividends and securities interest; excludes capital gains, rents, and net investment income). PF requires both components; null when not extracted.',
+              ),
+            tax_exempt_bond_investment_income: z
+              .number()
+              .nullable()
+              .describe(
+                'Income from investing tax-exempt bond proceeds in USD, 990 VIII 4 (txexmptbndsproceeds). Null when unextracted or inapplicable to EZ/PF.',
+              ),
+            royalties: z
+              .number()
+              .nullable()
+              .describe(
+                'Royalties in USD, 990 VIII 5 (royaltsinc). Null when unextracted or inapplicable to EZ/PF.',
+              ),
+            net_rental_income: z
+              .number()
+              .nullable()
+              .describe(
+                'Net rental income or loss in USD, 990 VIII 6d (netrntlinc). Null when unextracted or inapplicable to EZ/PF.',
+              ),
+            net_gain_from_asset_sales: z
+              .number()
+              .nullable()
+              .describe(
+                'Net gain or loss on asset sales excluding inventory in USD, 990 VIII 7d (netgnls) or EZ I 5c (gnsaleofastothr). Null when unextracted or inapplicable to PF.',
+              ),
+            gaming_gross: z
+              .number()
+              .nullable()
+              .describe(
+                'Gross gaming income in USD, 990 VIII 9a or EZ I 6a (grsincgaming). Null when unextracted or inapplicable to PF.',
+              ),
+            gaming_direct_expenses: z
+              .number()
+              .nullable()
+              .describe(
+                'Gaming-only direct expenses in USD, 990 VIII 9b (lessdirgaming). Null when unextracted or inapplicable to EZ/PF. EZ combines gaming and event expenses.',
+              ),
+            gaming_net: z
+              .number()
+              .nullable()
+              .describe(
+                'Net gaming income or loss in USD, 990 VIII 9c (netincgaming). Null when unextracted or inapplicable to EZ/PF. EZ combines gaming and event net income.',
+              ),
+            net_inventory_sales: z
+              .number()
+              .nullable()
+              .describe(
+                'Inventory sales less cost of goods sold in USD, 990 VIII 10c (netincsales) or EZ I 7c (grsprft). Null when unextracted or inapplicable to PF.',
+              ),
+            membership_dues: z
+              .number()
+              .nullable()
+              .describe(
+                'Membership dues and assessments in USD, EZ I 3 (duesassesmnts). Null when unextracted or inapplicable to 990/PF.',
+              ),
+            other_revenue: z
+              .number()
+              .nullable()
+              .describe(
+                'Other revenue in USD, 990 VIII 11e (miscrevtot11e) or EZ I 8 (othrevnue). Null when unextracted or inapplicable to PF.',
               ),
             other_salaries_and_wages: z
               .number()
@@ -283,7 +289,31 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               .number()
               .nullable()
               .describe(
-                '990-PF required distributable amount in USD, Part X line 7, distribamt. A payout requirement, not actual payments or a compliance measure. Null for other forms or when not extracted.',
+                '990-PF required distributable amount in USD, X 7 / XI 7 (newer / older forms, distribamt). This requirement alone establishes neither payments nor compliance. Null for other forms or when not extracted.',
+              ),
+            charitable_disbursements: z
+              .number()
+              .nullable()
+              .describe(
+                '990-PF cash-basis disbursements for charitable purposes in USD, I 26(d) (totexpnsexempt). Null for other forms or when not extracted.',
+              ),
+            minimum_investment_return: z
+              .number()
+              .nullable()
+              .describe(
+                '990-PF minimum investment return in USD, IX 6 / X 6 (newer / older forms, cmpmininvstret). Null for other forms or when not extracted.',
+              ),
+            undistributed_income: z
+              .number()
+              .nullable()
+              .describe(
+                '990-PF undistributed income for this year in USD, due by the end of the following year, XII 6f / XIII 6f column (d) (newer / older forms, undistribincyr). Null for other forms or when not extracted.',
+              ),
+            prior_years_undistributed_income: z
+              .boolean()
+              .nullable()
+              .describe(
+                'Whether the 990-PF reports prior years’ undistributed income under section 4942, VI-B 2a / VII-B 2a (newer / older forms, undistrinccd). Y means true, N means false. Null for other forms or a missing or unknown response.',
               ),
             fair_market_value_assets: z
               .number()
@@ -459,7 +489,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       thrownBy: 'service',
       when: 'The EIN does not correspond to a known organization in the Nonprofit Explorer database',
       recovery:
-        'Verify the EIN with nonprofit_search_organizations. Use the integer EIN value (leading zeros stripped).',
+        'Search by name with nonprofit_search_organizations and check the legal name and location before using the returned EIN.',
     },
     {
       reason: 'upstream_error',
@@ -494,61 +524,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       (input.to_year == null || (f.tax_prd_yr != null && f.tax_prd_yr <= input.to_year));
     const sortedFilings = filingsWithData.filter(inWindow).sort(compareTaxPeriods);
 
-    const mappedFilings = sortedFilings.map((f) => ({
-      tax_prd_yr: f.tax_prd_yr ?? 0,
-      tax_prd: f.tax_prd ?? 0,
-      form_type: formTypeLabel(f.formtype),
-      pdf_url: f.pdf_url ?? null,
-      updated: f.updated ?? null,
-      total_revenue: f.totrevenue ?? null,
-      total_expenses: f.totfuncexpns ?? null,
-      total_assets: f.totassetsend ?? null,
-      total_liabilities: f.totliabend ?? null,
-      net_assets:
-        (f.formtype === 2
-          ? f.tfundnworth
-          : f.formtype === 1
-            ? f.totnetassetsend
-            : f.totnetassetend) ?? null,
-      contributions_and_grants:
-        (f.formtype === 2 ? f.grscontrgifts : f.formtype === 1 ? f.totcntrbs : f.totcntrbgfts) ??
-        null,
-      program_service_revenue:
-        (f.formtype === 2 ? null : f.formtype === 1 ? f.prgmservrev : f.totprgmrevnue) ?? null,
-      investment_income:
-        f.formtype === 2
-          ? f.intrstrvnue != null && f.dividndsamt != null
-            ? f.intrstrvnue + f.dividndsamt
-            : null
-          : ((f.formtype === 1 ? f.othrinvstinc : f.invstmntinc) ?? null),
-      grants_paid: f.formtype === 2 ? (f.contrpdpbks ?? null) : null,
-      distributable_amount: f.formtype === 2 ? (f.distribamt ?? null) : null,
-      fair_market_value_assets: f.formtype === 2 ? (f.fairmrktvalamt ?? null) : null,
-      net_investment_income: f.formtype === 2 ? (f.netinvstinc ?? null) : null,
-      other_salaries_and_wages:
-        f.formtype === 1 || f.formtype === 2 ? null : (f.othrsalwages ?? null),
-      payroll_taxes: f.formtype === 1 || f.formtype === 2 ? null : (f.payrolltx ?? null),
-      professional_fundraising_fees:
-        f.formtype === 1 || f.formtype === 2 ? null : (f.profndraising ?? null),
-      fundraising_events_gross:
-        f.formtype === 2
-          ? null
-          : ((f.formtype === 1 ? f.grsrevnuefndrsng : f.grsincfndrsng) ?? null),
-      fundraising_events_direct_expenses:
-        f.formtype === 1 || f.formtype === 2 ? null : (f.lessdirfndrsng ?? null),
-      fundraising_events_net:
-        f.formtype === 1 || f.formtype === 2 ? null : (f.netincfndrsng ?? null),
-      gaming_and_fundraising_direct_expenses: f.formtype === 1 ? (f.direxpns ?? null) : null,
-      gaming_and_fundraising_net: f.formtype === 1 ? (f.netincfndrsng ?? null) : null,
-      /**
-       * Not derived. `totfuncexpns` is Form 990 Part IX column (A); the program-service
-       * total is column (B), which ProPublica does not return, and Part IX allocates
-       * every expense line across program, management, and fundraising — not just
-       * `compnsatncurrofcr`, `othrsalwages`, and `profndraising`.
-       */
-      program_expense_ratio: null,
-      executive_compensation: buildExecComp(f),
-    }));
+    const mappedFilings = sortedFilings.map(mapFiling);
 
     const mappedPdfOnly = filingsWithoutData
       .filter(inWindow)
@@ -628,6 +604,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
         `**Source 990 PDF:** ${f.pdf_url ? markdownLink(f.pdf_url, f.pdf_url) : 'Not yet available for this period'}`,
       );
       lines.push(`**Last updated:** ${escapeMarkdownInline(f.updated ?? 'Not provided')}`);
+      if (f.form_type_note) lines.push(f.form_type_note);
 
       lines.push('');
       lines.push('### Financials');
@@ -637,17 +614,25 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       lines.push(`**Liabilities (EoY):** ${money(f.total_liabilities)}`);
       lines.push(`**Net Assets (EoY):** ${money(f.net_assets)}`);
 
-      /** Program-service revenue has no corresponding 990-PF line item. */
-      const programRevenueAbsent =
-        f.form_type === '990-PF' ? notApplicableFor(f.form_type) : NOT_EXTRACTED;
+      const inapplicable = f.form_type_note ? 'Unknown form type' : notApplicableFor(f.form_type);
+      const only990 = f.form_type === '990' && !f.form_type_note ? NOT_EXTRACTED : inapplicable;
+      const onlyEz = f.form_type === '990-EZ' ? NOT_EXTRACTED : inapplicable;
+      const nonPf = f.form_type === '990-PF' || f.form_type_note ? inapplicable : NOT_EXTRACTED;
       lines.push('');
       lines.push('### Revenue Breakdown');
       lines.push(`**Contributions & Grants:** ${money(f.contributions_and_grants)}`);
-      lines.push(
-        `**Program Service Revenue:** ${money(f.program_service_revenue, programRevenueAbsent)}`,
-      );
+      lines.push(`**Program Service Revenue:** ${money(f.program_service_revenue, nonPf)}`);
       lines.push(`**Investment Income:** ${money(f.investment_income)}`);
-      const pfAbsent = f.form_type === '990-PF' ? NOT_EXTRACTED : notApplicableFor(f.form_type);
+      lines.push(
+        `**Tax-Exempt Bond Investment Income:** ${money(f.tax_exempt_bond_investment_income, only990)}`,
+      );
+      lines.push(`**Royalties:** ${money(f.royalties, only990)}`);
+      lines.push(`**Net Rental Income:** ${money(f.net_rental_income, only990)}`);
+      lines.push(`**Net Gain from Asset Sales:** ${money(f.net_gain_from_asset_sales, nonPf)}`);
+      lines.push(`**Net Inventory Sales:** ${money(f.net_inventory_sales, nonPf)}`);
+      lines.push(`**Membership Dues:** ${money(f.membership_dues, onlyEz)}`);
+      lines.push(`**Other Revenue:** ${money(f.other_revenue, nonPf)}`);
+      const pfAbsent = f.form_type === '990-PF' ? NOT_EXTRACTED : inapplicable;
       lines.push('');
       lines.push('### 990-PF Foundation Financials');
       if (
@@ -655,17 +640,26 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
         f.grants_paid == null &&
         f.distributable_amount == null &&
         f.fair_market_value_assets == null &&
-        f.net_investment_income == null
+        f.net_investment_income == null &&
+        f.charitable_disbursements == null &&
+        f.minimum_investment_return == null &&
+        f.undistributed_income == null &&
+        f.prior_years_undistributed_income == null
       ) {
         lines.push(
           `**Grants Paid; Distributable Amount; Fair-Market-Value Assets; Net Investment Income:** ${pfAbsent}`,
+          `**Charitable Disbursements; Minimum Investment Return; Undistributed Income; Prior Years’ Undistributed Income:** ${pfAbsent}`,
         );
       } else {
         lines.push(
           `**Grants Paid (Part I line 25 column (a)):** ${money(f.grants_paid, pfAbsent)}`,
         );
         lines.push(
-          `**Distributable Amount (required, Part X line 7):** ${money(f.distributable_amount, pfAbsent)}`,
+          `**Charitable Disbursements:** ${money(f.charitable_disbursements, pfAbsent)}`,
+          `**Minimum Investment Return:** ${money(f.minimum_investment_return, pfAbsent)}`,
+          `**Distributable Amount (required):** ${money(f.distributable_amount, pfAbsent)}`,
+          `**Undistributed Income:** ${money(f.undistributed_income, pfAbsent)}`,
+          `**Prior Years’ Undistributed Income:** ${f.prior_years_undistributed_income == null ? 'Unknown' : f.prior_years_undistributed_income ? 'Yes' : 'No'}`,
         );
         lines.push(
           `**Fair-Market-Value Assets (EoY, Item I):** ${money(f.fair_market_value_assets, pfAbsent)}`,
@@ -677,20 +671,19 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
 
       lines.push('');
       lines.push('### Salaries and Fundraising');
-      const only990 = f.form_type === '990' ? NOT_EXTRACTED : notApplicableFor(f.form_type);
-      const onlyEz = f.form_type === '990-EZ' ? NOT_EXTRACTED : notApplicableFor(f.form_type);
       lines.push(`**Other Salaries & Wages:** ${money(f.other_salaries_and_wages, only990)}`);
       lines.push(`**Payroll Taxes:** ${money(f.payroll_taxes, only990)}`);
       lines.push(
         `**Professional Fundraising Fees:** ${money(f.professional_fundraising_fees, only990)}`,
       );
-      lines.push(
-        `**Fundraising Events Gross:** ${money(f.fundraising_events_gross, programRevenueAbsent)}`,
-      );
+      lines.push(`**Fundraising Events Gross:** ${money(f.fundraising_events_gross, nonPf)}`);
       lines.push(
         `**Fundraising Events Direct Expenses:** ${money(f.fundraising_events_direct_expenses, only990)}`,
       );
       lines.push(`**Fundraising Events Net:** ${money(f.fundraising_events_net, only990)}`);
+      lines.push(`**Gaming Gross:** ${money(f.gaming_gross, nonPf)}`);
+      lines.push(`**Gaming Direct Expenses:** ${money(f.gaming_direct_expenses, only990)}`);
+      lines.push(`**Gaming Net:** ${money(f.gaming_net, only990)}`);
       lines.push(
         `**Gaming and Fundraising Direct Expenses:** ${money(f.gaming_and_fundraising_direct_expenses, onlyEz)}`,
       );
@@ -700,7 +693,11 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       lines.push('');
       lines.push('### Program Expense Ratio');
       if (r == null) {
-        lines.push(`${NOT_DERIVABLE} — see notes for this form below.`);
+        lines.push(
+          f.form_type_note
+            ? `${NOT_DERIVABLE} — verify the form and allocation on the source return.`
+            : `${NOT_DERIVABLE} — see notes for this form below.`,
+        );
       } else {
         lines.push(`**Ratio:** ${r.ratio != null ? PCT(r.ratio) : NOT_DERIVABLE}`);
         lines.push(`**Program Expenses:** ${money(r.program_expenses, NOT_REPORTED)}`);
@@ -714,14 +711,25 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       const ec = f.executive_compensation;
       lines.push('');
       lines.push(`### Executive Compensation (${ec.form_type})`);
+      const absent = f.form_type_note
+        ? inapplicable
+        : ec.field_name == null
+          ? NOT_EXTRACTED
+          : NOT_REPORTED;
       lines.push(
-        `**Total (${ec.field_name ?? 'source field: null'}):** ${money(ec.amount, ec.field_name == null ? NOT_EXTRACTED : NOT_REPORTED)}`,
+        `**Total (${ec.field_name ?? 'source field: null'}):** ${money(ec.amount, absent)}`,
       );
+      if (f.form_type_note) lines.push(`*${escapeMarkdownInline(ec.note)}*`);
     }
 
-    for (const form of new Set(result.filings.map((f) => f.form_type))) {
+    const known = result.filings.filter((f) => !f.form_type_note);
+    for (const form of new Set(known.map((f) => f.form_type))) {
       lines.push('');
-      lines.push(`## Notes applying to every ${form} extracted filing above`);
+      const scope =
+        form === '990' && known.length < result.filings.length
+          ? ' (excluding fallback labels)'
+          : '';
+      lines.push(`## Notes applying to every ${form} extracted filing above${scope}`);
       lines.push(
         form === '990'
           ? 'Program Expense Ratio: Not derivable from this data source — ProPublica returns no Form 990 Part IX program-service expense total. Read Part IX of the source return for the relevant period to find the program, management, and fundraising split.'
@@ -730,19 +738,24 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       if (form === '990-PF') {
         lines.push(
           '990-PF investment income is Part I column (a), lines 3–4: savings interest plus dividends and securities interest; excludes capital gains, rents, and net investment income. Both components must be extracted. The distributable amount is a payout requirement, not actual payments or a compliance measure.',
+          'Grants paid are per books. Charitable disbursements use the cash basis (I 26(d)). Neither figure alone establishes qualifying distributions.',
+          'On newer / older forms, minimum investment return appears at IX 6 / X 6 and the distributable amount at X 7 / XI 7. This year’s undistributed income (XII 6f / XIII 6f, column (d)) is due by the end of the following year. The section 4942 question (VI-B 2a / VII-B 2a) covers prior years.',
         );
       } else {
         lines.push(
           form === '990'
-            ? 'Other Salaries & Wages: Part IX 7A; Payroll Taxes: Part IX 10A; Professional Fundraising Fees: Part IX 11eA. Fundraising Events Gross/Direct Expenses/Net: Part VIII 8a/8b/8c. Null means not extracted.'
+            ? 'Part VIII reports income from investing tax-exempt bond proceeds (4), royalties (5), net rental income (6d), net gain or loss on asset sales (7d), gaming gross, direct expenses and net (VIII 9a/9b/9c), net inventory sales (10c) and other revenue (11e).'
+            : 'Part I reports membership dues and assessments (3), net gain or loss on asset sales (5c), gross gaming income (I 6a), net inventory sales (7c) and other revenue (8).',
+        );
+        lines.push(
+          form === '990'
+            ? 'Other Salaries & Wages: Part IX 7A; Payroll Taxes: Part IX 10A; Professional Fundraising Fees: Part IX 11eA. Fundraising Events Gross/Direct Expenses/Net: Part VIII 8a/8b/8c. Null applicable figures mean not extracted.'
             : 'Fundraising Events Gross: Part I 6b. Gaming and Fundraising Direct Expenses/Net: Part I 6c/6d combine gaming and events; no event-only split is extracted. Null applicable figures mean not extracted.',
         );
         lines.push('Fundraising Events Gross excludes contributions reported separately.');
       }
       for (const note of new Set(
-        result.filings
-          .filter((f) => f.form_type === form)
-          .map((f) => f.executive_compensation.note),
+        known.filter((f) => f.form_type === form).map((f) => f.executive_compensation.note),
       ))
         lines.push(`*${escapeMarkdownInline(note)}*`);
     }

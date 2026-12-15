@@ -42,41 +42,58 @@ export interface RawSearchResponse {
 
 /** Raw filing with extracted financial data. */
 export interface RawFiling {
+  cmpmininvstret?: number | null;
   compnsatncurrofcr?: number | null;
   compofficers?: number | null;
   contrpdpbks?: number | null;
   direxpns?: number | null;
   distribamt?: number | null;
   dividndsamt?: number | null;
+  duesassesmnts?: number | null;
   fairmrktvalamt?: number | null;
   form_type?: string;
   formtype?: number; // 0=990, 1=990-EZ, 2=990-PF
+  gnsaleofastothr?: number | null;
   grscontrgifts?: number | null;
   grsincfndrsng?: number | null;
+  grsincgaming?: number | null;
+  grsprft?: number | null;
   grsrevnuefndrsng?: number | null;
   intrstrvnue?: number | null;
   invstmntinc?: number | null;
   lessdirfndrsng?: number | null;
+  lessdirgaming?: number | null;
+  miscrevtot11e?: number | null;
+  netgnls?: number | null;
   netincfndrsng?: number | null;
+  netincgaming?: number | null;
+  netincsales?: number | null;
   netinvstinc?: number | null;
+  netrntlinc?: number | null;
+  othrevnue?: number | null;
   othrinvstinc?: number | null;
   othrsalwages?: number | null;
   payrolltx?: number | null;
   pdf_url?: string | null;
   prgmservrev?: number | null;
   profndraising?: number | null;
+  royaltsinc?: number | null;
   tax_prd?: number;
   tax_prd_yr?: number;
   tfundnworth?: number | null;
   totassetsend?: number | null;
   totcntrbgfts?: number | null;
   totcntrbs?: number | null;
+  totexpnsexempt?: number | null;
   totfuncexpns?: number | null;
   totliabend?: number | null;
   totnetassetend?: number | null;
   totnetassetsend?: number | null;
   totprgmrevnue?: number | null;
   totrevenue?: number | null;
+  txexmptbndsproceeds?: number | null;
+  undistribincyr?: number | null;
+  undistrinccd?: string | null;
   updated?: string | null;
 }
 
