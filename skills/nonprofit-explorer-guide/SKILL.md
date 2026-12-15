@@ -4,7 +4,7 @@ description: Use with nonprofit_* tools for nonprofit diligence, financial trend
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -30,16 +30,16 @@ For a name-only request, obtain the EIN from nonprofit_search_organizations. Mat
 
 ### Donation or grant diligence
 
-Resolve the intended entity, then use nonprofit_get_organization to separate IRS classifications, BMF context, and extracted financials. Distinguish public charities from private foundations rather than treating every 501(c)(3) as the same organization type. For current exemption questions, verify outside the BMF snapshot. Follow nonprofit_get_filings to inspect coverage and source documents before drawing conclusions about activity or financial health.
+Resolve the intended entity, then use nonprofit_get_organization to separate IRS classifications, BMF context, and extracted financials. Distinguish public charities from private foundations within 501(c)(3). For current exemption or donation deductibility, [check the IRS record](https://github.com/cyanheads/nonprofit-explorer-mcp-server/blob/main/docs/current-eligibility-verification.md) even when a profile resolves. Follow nonprofit_get_filings to inspect coverage and source documents before drawing conclusions about activity or financial health.
 
 ### Financial trends and peer comparisons
 
 Select the requested fiscal-year interval across both filing collections. Compare the unfiltered counts and year spans before interpreting an empty interval. A year between the endpoints can still have no return. Label financial comparisons with the period and form.
 
-For 990-PF, investment_income covers savings interest plus dividends and securities interest, excluding capital gains, rents, and net investment income. Do not treat it as total investment performance or interchange it with net_investment_income. Keep grants paid, required distributable amount, and fair-market-value assets distinct; their presence does not establish payout compliance.
+For 990-PF, investment_income covers savings interest plus dividends and securities interest, excluding capital gains, rents, and net investment income. Do not treat it as total investment performance or interchange it with net_investment_income. Keep grants per books, cash-basis charitable disbursements, the required distributable amount and fair-market-value assets distinct. Check the return for qualifying distributions before assessing payout compliance. Read the prior-years flag separately from the current year’s undistributed income.
 
 ### Fundraising and compensation research
 
-Keep professional fundraising fees distinct from total fundraising expense. Form 990 event gross, direct expense, and net figures describe events; 990-EZ direct expense and net figures combine gaming with fundraising. Do not compare the combined EZ figures as event-only results or infer event-only net from them. Preserve negative net amounts as reported.
+Keep professional fundraising fees distinct from total fundraising expense. Form 990 separates gaming and fundraising events. Form 990-EZ separates gross receipts but combines direct expenses and net income. Count the combined net once when comparing revenue. It cannot establish either activity’s net on its own. Preserve negative net amounts as reported.
 
 For compensation, use the form-specific source and note returned with the amount. Check the return itself for individual pay. ProPublica’s `pct_compnsatncurrofcr` cannot establish a governance ratio.

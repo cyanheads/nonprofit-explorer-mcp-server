@@ -1,6 +1,6 @@
 # nonprofit-explorer-mcp-server - Directory Structure
 
-Generated on: 2026-11-20 22:42:11
+Generated on: 2026-12-15 00:15:04
 
 ```text
 nonprofit-explorer-mcp-server/
@@ -30,6 +30,7 @@ nonprofit-explorer-mcp-server/
 │   ├── 0.4.x/
 │   └── template.md
 ├── docs/
+│   ├── current-eligibility-verification.md
 │   ├── design.md
 │   └── idea.md
 ├── framework-skills/
@@ -149,14 +150,16 @@ nonprofit-explorer-mcp-server/
 │   │   ├── resources/
 │   │   │   └── definitions/
 │   │   └── tools/
-│   │       └── definitions/
-│   │           ├── nonprofit-get-filings.tool.ts
-│   │           ├── nonprofit-get-organization.tool.ts
-│   │           └── nonprofit-search-organizations.tool.ts
+│   │       ├── definitions/
+│   │       │   ├── nonprofit-get-filings.tool.ts
+│   │       │   ├── nonprofit-get-organization.tool.ts
+│   │       │   └── nonprofit-search-organizations.tool.ts
+│   │       └── ein-input.ts
 │   ├── services/
 │   │   └── nonprofit-explorer/
 │   │       ├── filing-history.ts
 │   │       ├── filing-requirements.ts
+│   │       ├── map-filing.ts
 │   │       ├── nonprofit-explorer-service.ts
 │   │       └── types.ts
 │   └── index.ts
@@ -198,6 +201,7 @@ nonprofit-explorer-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
