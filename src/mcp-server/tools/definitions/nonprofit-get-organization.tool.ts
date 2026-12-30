@@ -4,9 +4,19 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { einInput } from '@/mcp-server/tools/ein-input.js';
+import { getIrsEfileService } from '@/services/irs-efile/irs-efile-service.js';
+import type {
+  EfileFunctionalExpenses,
+  EfilePerson,
+  ParsedEfileReturn,
+} from '@/services/irs-efile/types.js';
+import {
+  bmfDepartureNotice,
+  parseBmfDataSource,
+} from '@/services/nonprofit-explorer/bmf-currency.js';
 import {
   compareTaxPeriods,
   formTypeLabel,
@@ -28,6 +38,8 @@ const USD = (n: number) => `$${n.toLocaleString()}`;
 const NOT_ON_RECORD = 'Not on record';
 /** A figure ProPublica did not extract from the filing. */
 const NOT_EXTRACTED = 'Not extracted';
+/** A figure the organization did not report on the e-file XML return. */
+const NOT_REPORTED = 'Not reported';
 /** No IRS classification code on record for this organization. */
 const NOT_CLASSIFIED = 'Not classified';
 
@@ -90,11 +102,17 @@ function decodeIrsCode(
 export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
   title: 'Get Nonprofit Organization',
   description:
-    'Full profile for a tax-exempt org by EIN: legal identity, IRS classification and BMF filing requirements, latest extracted financial snapshot, newest recorded return, and newest rendered e-file link. The recorded return and rendered e-file come from separate sources, which may cover different periods. Use nonprofit_search_organizations first to resolve a name to an EIN. Data from ProPublica Nonprofit Explorer and IRS Form 990 filings.',
+    'Retrieve the full profile for a tax-exempt organization by EIN: legal identity, IRS classification, Business Master File currency and filing requirements, latest extracted financial snapshot, newest recorded return, and newest rendered e-file link. Set include_return_detail to true to read the newest IRS Form 990-series e-file XML for Form 990 functional expenses, program_expense_ratio, and named officer, director, trustee, and key employee compensation. The recorded return and rendered e-file come from separate sources, which may cover different periods. Use nonprofit_search_organizations first to resolve a name to an EIN. Data from ProPublica Nonprofit Explorer and IRS Form 990 filings.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
     ein: einInput,
+    include_return_detail: z
+      .boolean()
+      .default(false)
+      .describe(
+        'When true, reads the newest IRS Form 990-series e-file XML for latest_object_id and populates newest_efile with Form 990 functional expenses, program_expense_ratio, and named officer, director, trustee, and key employee compensation across Form 990, 990-EZ, and 990-PF. When false (default), makes no IRS XML requests and omits newest_efile.',
+      ),
   }),
 
   output: z.object({
@@ -152,13 +170,13 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       .string()
       .nullable()
       .describe(
-        'Whether contributions to this org are tax-deductible, as "<IRS code> — <meaning>". Three states, not two: code 1 deductible, code 2 not deductible, code 4 deductible by treaty (foreign orgs). Null when the IRS Business Master File records no deductibility code.',
+        'Whether contributions to this org are tax-deductible, as "<IRS code> — <meaning>". Three states, not two: code 1 deductible, code 2 not deductible, code 4 deductible by treaty (foreign orgs). When in_current_bmf is false, this is a last known BMF value predating bmf_date rather than current status. Null when the IRS Business Master File records no deductibility code.',
       ),
     exempt_status: z
       .string()
       .nullable()
       .describe(
-        'IRS exemption status as "<IRS code> — <meaning>"; code 1 is an unconditional exemption. This records what the IRS granted, not whether the exemption is still in force — the Business Master File is a lagging snapshot and automatic revocations are published separately. Null when the Business Master File records no status code.',
+        'IRS exemption status as "<IRS code> — <meaning>"; code 1 is an unconditional exemption. This records what the IRS granted, not whether the exemption is still in force — check in_current_bmf as well, because the Business Master File is a lagging snapshot, pre_* records carry last known values after BMF departure, and automatic revocations are published separately. Null when the Business Master File records no status code.',
       ),
     foundation_type: z
       .string()
@@ -171,6 +189,24 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       .nullable()
       .describe(
         'Tax year ending month for the latest return recorded in the IRS Business Master File, returned as YYYY-MM-01 (e.g., "2025-06-01" means the year ending June 2025). The day is a placeholder. Null when not on record.',
+      ),
+    bmf_data_source: z
+      .string()
+      .nullable()
+      .describe(
+        'ProPublica IRS Business Master File provenance marker (e.g., "current_2026_12_18", "pre_2025_08_14", or "xml_backfill"). Distinct from top-level data_source attribution. Null when omitted or blank.',
+      ),
+    bmf_date: z
+      .string()
+      .nullable()
+      .describe(
+        'ISO date (YYYY-MM-DD) parsed from a valid current_YYYY_MM_DD or pre_YYYY_MM_DD bmf_data_source marker. For pre_* records this is a BMF cutoff date predating departure, not a revocation date. Null for missing, malformed, or non-BMF values such as "xml_backfill".',
+      ),
+    in_current_bmf: z
+      .boolean()
+      .nullable()
+      .describe(
+        'True when bmf_data_source is a valid current_YYYY_MM_DD marker, false when it is a valid pre_YYYY_MM_DD marker (the organization left the current IRS Business Master File before bmf_date and its BMF codes are last known values), and null when missing, malformed, or non-BMF such as "xml_backfill".',
       ),
     filing_requirement: z
       .string()
@@ -271,6 +307,109 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       .describe(
         'Latest extracted financial snapshot, which can predate PDF-only returns. Null if no filings_with_data are available.',
       ),
+    newest_efile: z
+      .object({
+        object_id: z
+          .string()
+          .describe('18-digit IRS e-file object ID that was fetched and parsed.'),
+        tax_period_end: z
+          .string()
+          .nullable()
+          .describe(
+            'Tax period ending date from the e-file ReturnHeader (YYYY-MM-DD). Null when absent from the XML.',
+          ),
+        form_type: z
+          .string()
+          .nullable()
+          .describe(
+            'Normalized IRS form type from the e-file ReturnHeader ("990", "990-EZ", "990-PF"), or an unrecognized ReturnTypeCd verbatim. Null when absent.',
+          ),
+        functional_expenses: z
+          .object({
+            total: z
+              .number()
+              .nullable()
+              .describe(
+                'Total functional expenses in USD (Form 990 Part IX column A). Null when absent.',
+              ),
+            program_services: z
+              .number()
+              .nullable()
+              .describe(
+                'Program services expenses in USD (Form 990 Part IX column B). Null when absent.',
+              ),
+            management_and_general: z
+              .number()
+              .nullable()
+              .describe(
+                'Management and general expenses in USD (Form 990 Part IX column C). Null when absent.',
+              ),
+            fundraising: z
+              .number()
+              .nullable()
+              .describe(
+                'Fundraising expenses in USD (Form 990 Part IX column D). Null when absent.',
+              ),
+          })
+          .nullable()
+          .describe(
+            'Form 990 Part IX functional expense breakdown in USD. Null on Form 990-EZ and Form 990-PF (inapplicable) or when absent from Form 990 XML.',
+          ),
+        program_expense_ratio: z
+          .number()
+          .nullable()
+          .describe(
+            'Decimal ratio (0 to 1, rounded to 3 decimal places) of program_services divided by total functional expenses. Null when total is absent or non-positive, program_services is absent, or the form is not Form 990.',
+          ),
+        people: z
+          .array(
+            z
+              .object({
+                name: z
+                  .string()
+                  .describe(
+                    'Officer, director, trustee, or key employee name, or joined business name for an institutional trustee.',
+                  ),
+                title: z
+                  .string()
+                  .nullable()
+                  .describe('Reported position or title from the e-file XML. Null when absent.'),
+                hours_per_week: z
+                  .number()
+                  .nullable()
+                  .describe('Average hours per week devoted to the position. Null when absent.'),
+                pay_from_organization: z
+                  .number()
+                  .nullable()
+                  .describe(
+                    'Reportable compensation from the organization in USD (Form 990 Part VII or Form 990-EZ/990-PF CompensationAmt). Null when absent.',
+                  ),
+                pay_from_related: z
+                  .number()
+                  .nullable()
+                  .describe(
+                    'Reportable compensation from related organizations in USD (Form 990 Part VII). Always null on Form 990-EZ and Form 990-PF (inapplicable) or when absent.',
+                  ),
+                other_compensation: z
+                  .number()
+                  .nullable()
+                  .describe(
+                    'Estimated other compensation in USD (Form 990 OtherCompensationAmt, or sum of reported EmployeeBenefitProgramAmt and ExpenseAccountOtherAllwncAmt on Form 990-EZ and Form 990-PF). Null when absent.',
+                  ),
+              })
+              .describe(
+                'Named officer, director, trustee, or key employee compensation row from the e-file XML.',
+              ),
+          )
+          .describe(
+            'Named officers, directors, trustees, and key employees reported on the newest e-file return (addresses omitted).',
+          ),
+      })
+      .nullable()
+      .optional()
+      .describe(
+        'Detail parsed from the newest IRS Form 990-series e-file XML when include_return_detail is true. Omitted when include_return_detail is false or omitted; null when requested but latest_object_id is absent, not found in IRS archives, or unreadable.',
+      ),
     filing_count: z.number().describe('Total filings with extracted data on record.'),
     filing_count_pdf_only: z
       .number()
@@ -286,7 +425,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       .string()
       .optional()
       .describe(
-        'Present only when both filing histories are empty. Describes dataset absence and BMF context without inferring its cause.',
+        'Present when one or more profile caveats apply, composed into a single string: (1) BMF departure warning when in_current_bmf is false (codes are last known values predating bmf_date, not proof of revocation), (2) empty-history BMF context when both filing histories are empty, and (3) IRS e-file unavailability notice when include_return_detail is true and newest_efile is null.',
       ),
   },
   enrichmentTrailer: {
@@ -346,8 +485,6 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     const pdfOnly = raw.filings_without_data ?? [];
     const latest = filings.toSorted(compareTaxPeriods)[0] ?? null;
     const newestReturn = [...filings, ...pdfOnly].sort(compareTaxPeriods)[0];
-    if (filings.length === 0 && pdfOnly.length === 0)
-      ctx.enrich.notice(emptyHistoryNotice(org, ein));
 
     const latestFiling = latest
       ? {
@@ -374,6 +511,83 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     const latestObjectId =
       typeof objectId === 'string' && objectId.length > 0 && !/\D/.test(objectId) ? objectId : null;
 
+    const bmf = parseBmfDataSource(org.data_source);
+    const baseDataSource = raw.data_source ?? 'ProPublica Nonprofit Explorer, IRS Form 990 data.';
+    let dataSource = baseDataSource;
+
+    const notices: string[] = [];
+    if (bmf.in_current_bmf === false && bmf.bmf_date !== null) {
+      notices.push(bmfDepartureNotice(org.name ?? '', strein, bmf.bmf_date));
+    }
+    if (filings.length === 0 && pdfOnly.length === 0) {
+      notices.push(emptyHistoryNotice(org, ein));
+    }
+
+    const includeReturnDetail = input.include_return_detail;
+    type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+    let newestEfile: {
+      object_id: ParsedEfileReturn['object_id'];
+      tax_period_end: ParsedEfileReturn['tax_period_end'];
+      form_type: ParsedEfileReturn['form_type'];
+      functional_expenses: Mutable<EfileFunctionalExpenses> | null;
+      program_expense_ratio: ParsedEfileReturn['program_expense_ratio'];
+      people: Array<Mutable<EfilePerson>>;
+    } | null = null;
+
+    if (includeReturnDetail) {
+      if (latestObjectId === null) {
+        notices.push(
+          'ProPublica reports no latest_object_id for this organization, so newest IRS e-file XML detail could not be fetched.',
+        );
+      } else {
+        try {
+          const efileResult = await getIrsEfileService().getEfileReturn(latestObjectId, ctx);
+          if (efileResult.status === 'found') {
+            const { filing } = efileResult;
+            newestEfile = {
+              object_id: filing.object_id,
+              tax_period_end: filing.tax_period_end,
+              form_type: filing.form_type,
+              functional_expenses: filing.functional_expenses
+                ? { ...filing.functional_expenses }
+                : null,
+              program_expense_ratio: filing.program_expense_ratio,
+              people: filing.people.map((p) => ({ ...p })),
+            };
+            dataSource = `${baseDataSource.trimEnd()} Newest e-file detail from IRS Form 990 XML e-file data.`;
+          } else {
+            const detail = efileResult.detail.replace(/\.+$/, '');
+            notices.push(
+              `Newest IRS e-file XML for object ID ${latestObjectId} could not be retrieved (${detail}); returning the ProPublica profile without newest_efile detail.`,
+            );
+          }
+        } catch (err) {
+          if (ctx.signal.aborted) throw err;
+          ctx.log.warning(
+            'IRS e-file XML read failed; returning profile without newest_efile detail',
+            {
+              ein: einNum,
+              objectId: latestObjectId,
+              errorCode: err instanceof McpError ? err.code : undefined,
+              errorReason:
+                err instanceof McpError
+                  ? err.data?.reason
+                  : err instanceof Error
+                    ? err.name
+                    : 'unknown',
+            },
+          );
+          notices.push(
+            `Newest IRS e-file XML for object ID ${latestObjectId} could not be read; returning the ProPublica profile without newest_efile detail.`,
+          );
+        }
+      }
+    }
+
+    if (notices.length > 0) {
+      ctx.enrich.notice(notices.join(' '));
+    }
+
     return {
       ein: einNum,
       strein,
@@ -393,6 +607,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       exempt_status: decodeIrsCode(org.exempt_organization_status_code, EXEMPT_STATUS_LABELS),
       foundation_type: decodeIrsCode(org.foundation_code, FOUNDATION_LABELS),
       bmf_tax_period: org.tax_period ?? null,
+      ...bmf,
       ...filingRequirements(org),
       latest_object_id: latestObjectId,
       latest_full_text_url: latestObjectId ? `${propublicaUrl}/${latestObjectId}/full` : null,
@@ -405,9 +620,10 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
           }
         : null,
       latest_filing: latestFiling,
+      ...(includeReturnDetail ? { newest_efile: newestEfile } : {}),
       filing_count: filings.length,
       filing_count_pdf_only: pdfOnly.length,
-      data_source: raw.data_source ?? 'ProPublica Nonprofit Explorer, IRS Form 990 data.',
+      data_source: dataSource,
       propublica_url: propublicaUrl,
     };
   },
@@ -428,6 +644,13 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     lines.push(
       `**BMF Secondary Name Line:** ${escapeMarkdownInline(result.sort_name ?? NOT_ON_RECORD)}`,
     );
+    if (result.in_current_bmf === false) {
+      lines.push('');
+      lines.push(
+        `> ⚠️ ${escapeMarkdownInline(bmfDepartureNotice(result.name, result.strein, result.bmf_date ?? 'the recorded BMF cutoff date'))}`,
+      );
+      lines.push('');
+    }
     lines.push(
       `**Type:** ${result.subsection_code != null ? `501(c)(${result.subsection_code})` : NOT_CLASSIFIED}`,
     );
@@ -444,6 +667,15 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     );
     lines.push(
       `**BMF Tax Period:** ${escapeMarkdownInline(result.bmf_tax_period ?? NOT_ON_RECORD)}`,
+    );
+    lines.push(
+      `**BMF Data Source:** ${escapeMarkdownInline(result.bmf_data_source ?? NOT_ON_RECORD)}`,
+    );
+    lines.push(
+      `**BMF Date:** ${escapeMarkdownInline(result.bmf_date ?? (result.bmf_data_source == null ? NOT_ON_RECORD : 'Unknown'))}`,
+    );
+    lines.push(
+      `**In Current BMF:** ${result.in_current_bmf === null ? 'Unknown' : result.in_current_bmf ? 'Yes' : 'No'}`,
     );
     lines.push(
       `**Filing Requirement:** ${escapeMarkdownInline(result.filing_requirement ?? NOT_ON_RECORD)}`,
@@ -506,6 +738,61 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     } else {
       lines.push('');
       lines.push('*No extracted financial snapshot or PDF-only filing on record.*');
+    }
+
+    if (result.newest_efile === null) {
+      lines.push('');
+      lines.push('## Newest E-file Detail');
+      lines.push('*Newest IRS e-file XML detail is unavailable for this organization.*');
+    } else if (result.newest_efile !== undefined) {
+      const efile = result.newest_efile;
+      const formAbsentLabel =
+        efile.form_type !== null && efile.form_type !== '990'
+          ? `Not applicable for ${escapeMarkdownInline(efile.form_type)}`
+          : NOT_REPORTED;
+      lines.push('');
+      lines.push(
+        `## Newest E-file Detail (${escapeMarkdownInline(efile.form_type ?? 'Unknown form')}, period ending ${escapeMarkdownInline(efile.tax_period_end ?? NOT_ON_RECORD)})`,
+      );
+      lines.push(`**Object ID:** ${escapeMarkdownInline(efile.object_id)}`);
+      if (efile.functional_expenses !== null) {
+        lines.push('');
+        lines.push('### Functional Expenses');
+        lines.push(
+          `**Total Functional Expenses:** ${money(efile.functional_expenses.total, NOT_REPORTED)}`,
+        );
+        lines.push(
+          `**Program Services:** ${money(efile.functional_expenses.program_services, NOT_REPORTED)}`,
+        );
+        lines.push(
+          `**Management and General:** ${money(efile.functional_expenses.management_and_general, NOT_REPORTED)}`,
+        );
+        lines.push(
+          `**Fundraising:** ${money(efile.functional_expenses.fundraising, NOT_REPORTED)}`,
+        );
+      } else {
+        lines.push(`**Functional Expenses:** ${formAbsentLabel}`);
+      }
+      lines.push(
+        `**Program Expense Ratio:** ${efile.program_expense_ratio !== null ? `${(efile.program_expense_ratio * 100).toFixed(1)}% (${efile.program_expense_ratio})` : formAbsentLabel}`,
+      );
+      lines.push('');
+      lines.push(`### Officers, Directors, Trustees, and Key Employees (${efile.people.length})`);
+      if (efile.people.length === 0) {
+        lines.push('*None reported on this return.*');
+      } else {
+        for (const p of efile.people) {
+          const name = escapeMarkdownInline(p.name || NOT_REPORTED);
+          const title = escapeMarkdownInline(p.title ?? NOT_REPORTED);
+          const hours = p.hours_per_week == null ? NOT_REPORTED : `${p.hours_per_week}`;
+          const orgPay = money(p.pay_from_organization, NOT_REPORTED);
+          const relatedPay = money(p.pay_from_related, formAbsentLabel);
+          const otherPay = money(p.other_compensation, NOT_REPORTED);
+          lines.push(
+            `- **${name}** (${title}) — Hours/wk: ${hours} | Org pay: ${orgPay} | Related pay: ${relatedPay} | Other comp: ${otherPay}`,
+          );
+        }
+      }
     }
 
     lines.push('');

@@ -3,10 +3,13 @@
  * @module tests/tools/nonprofit-get-organization.tool.test
  */
 
+import { deflateRawSync } from 'node:zlib';
 import { JsonRpcErrorCode, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nonprofitGetOrganization } from '@/mcp-server/tools/definitions/nonprofit-get-organization.tool.js';
+import { crc32, ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED } from '@/services/irs-efile/deflate64.js';
+import * as irsEfileModule from '@/services/irs-efile/irs-efile-service.js';
 import * as svcModule from '@/services/nonprofit-explorer/nonprofit-explorer-service.js';
 
 type OrgOutput = Parameters<NonNullable<typeof nonprofitGetOrganization.format>>[0];
@@ -32,6 +35,9 @@ const makeFormatOutput = (overrides: Partial<OrgOutput> = {}): OrgOutput => ({
   exempt_status: '1 — Unconditional Exemption',
   foundation_type: '15 — Publicly supported organization 170(b)(1)(A)(vi)',
   bmf_tax_period: '2025-06-01',
+  bmf_data_source: 'current_2026_12_18',
+  bmf_date: '2026-12-18',
+  in_current_bmf: true,
   filing_requirement: null,
   pf_filing_requirement: null,
   affiliation: null,
@@ -118,7 +124,7 @@ describe('nonprofitGetOrganization', () => {
       }),
     } as unknown as svcModule.NonprofitExplorerService);
     const result = await nonprofitGetOrganization.handler(
-      { ein: 530196605 },
+      nonprofitGetOrganization.input.parse({ ein: 530196605 }),
       createMockContext({ errors: nonprofitGetOrganization.errors }),
     );
     expect(result.latest_filing?.total_revenue).toBe(2);
@@ -200,7 +206,7 @@ describe('nonprofitGetOrganization', () => {
       getOrganization: vi.fn().mockResolvedValue(makeRawOrgResponse({ exemption_number: 0 })),
     } as unknown as svcModule.NonprofitExplorerService);
     const result = await nonprofitGetOrganization.handler(
-      { ein: 530196605 },
+      nonprofitGetOrganization.input.parse({ ein: 530196605 }),
       createMockContext({ errors: nonprofitGetOrganization.errors }),
     );
     expect(result.group_exemption_number).toBe(0);
@@ -214,6 +220,10 @@ describe('nonprofitGetOrganization', () => {
       form_type: '990',
     });
   });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   beforeEach(() => {
     vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
       search: vi.fn(),
@@ -602,5 +612,956 @@ describe('nonprofitGetOrganization', () => {
     expect(text).toContain('Shared Services Center');
     expect(text).not.toContain('\n*Shared Services Center*');
     expect(text).toMatch(/Secondary Name Line.*Shared Services Center/);
+  });
+
+  it('preserves top-level ProPublica data_source attribution and omits notice when filings exist', async () => {
+    const attribution =
+      'ProPublica Nonprofit Explorer API: https://projects.propublica.org/nonprofits/api/\nIRS EO BMF';
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue({
+        ...makeRawOrgResponse(),
+        data_source: attribution,
+      }),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const result = await runToolContract(nonprofitGetOrganization, { ein: 530196605 });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      data_source: attribution,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(renderText(result.content)).toContain('ProPublica Nonprofit Explorer API:');
+  });
+});
+
+/** Build a valid minimal ZIP32 archive in memory for low-seam IrsEfileService tests. */
+function buildTestZip(
+  entries: ReadonlyArray<{ filename: string; xml: string; method?: 0 | 8 }>,
+): Uint8Array {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const item of entries) {
+    const nameBytes = encoder.encode(item.filename);
+    const rawBytes = encoder.encode(item.xml);
+    const method = item.method ?? ZIP_METHOD_DEFLATE;
+    const compressed =
+      method === ZIP_METHOD_STORED ? rawBytes : new Uint8Array(deflateRawSync(rawBytes));
+    const checksum = crc32(rawBytes);
+
+    const local = new Uint8Array(30 + nameBytes.length + compressed.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, method, true);
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, compressed.length, true);
+    lv.setUint32(22, rawBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    local.set(compressed, 30 + nameBytes.length);
+    localParts.push(local);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, method, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, compressed.length, true);
+    cv.setUint32(24, rawBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    cdParts.push(cd);
+
+    offset += local.length;
+  }
+
+  const cdOffset = offset;
+  const cdSize = cdParts.reduce((sum, p) => sum + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdOffset, true);
+
+  const total = cdOffset + cdSize + eocd.length;
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (const part of [...localParts, ...cdParts, eocd]) {
+    out.set(part, cursor);
+    cursor += part.length;
+  }
+  return out;
+}
+
+/** Create a Range-capable mock fetch serving an IRS catalog HTML page and in-memory ZIP archives. */
+function createIrsRangeFetch(archives: Readonly<Record<string, Uint8Array>>) {
+  const calls: Array<{ url: string; range: string | null }> = [];
+  const catalogHtml = Object.keys(archives)
+    .map((url) => `<a href="${url}">${url}</a>`)
+    .join('\n');
+
+  const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const headers = new Headers(init?.headers);
+    const range = headers.get('range');
+    calls.push({ url, range });
+
+    if (url.includes('form-990-series-downloads')) {
+      return new Response(catalogHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+
+    const zipBytes = archives[url];
+    if (!zipBytes) {
+      return new Response('Not Found', { status: 404 });
+    }
+
+    const total = zipBytes.length;
+    if (!range) {
+      return new Response(zipBytes, { status: 200 });
+    }
+
+    const suffixMatch = /^bytes=-(\d+)$/.exec(range);
+    const explicitMatch = /^bytes=(\d+)-(\d+)$/.exec(range);
+    let start = 0;
+    let end = total - 1;
+    if (suffixMatch) {
+      const len = Number(suffixMatch[1]);
+      start = Math.max(0, total - len);
+    } else if (explicitMatch) {
+      start = Number(explicitMatch[1]);
+      end = Math.min(total - 1, Number(explicitMatch[2]));
+    }
+    const slice = zipBytes.slice(start, end + 1);
+    return new Response(slice, {
+      status: 206,
+      headers: {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        ETag: '"test-etag-v1"',
+      },
+    });
+  }) as unknown as typeof fetch;
+
+  return { fetchImpl, calls };
+}
+
+describe('nonprofitGetOrganization — BMF currency (#45)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('surfaces pre_* BMF departure fields and warns on both structuredContent and content[]', async () => {
+    const attribution = 'ProPublica Nonprofit Explorer API';
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue({
+        ...makeRawOrgResponse({
+          ein: 10927168,
+          strein: '01-0927168',
+          name: 'Liberty On The Rocks',
+          data_source: 'pre_2025_08_14',
+          deductibility_code: 1,
+          exempt_organization_status_code: 1,
+          foundation_code: 15,
+          tax_period: '2021-12-01',
+        }),
+        data_source: attribution,
+      }),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const result = await runToolContract(nonprofitGetOrganization, { ein: '01-0927168' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      bmf_data_source: 'pre_2025_08_14',
+      bmf_date: '2025-08-14',
+      in_current_bmf: false,
+      data_source: attribution,
+      deductible: '1 — contributions are deductible',
+      exempt_status: '1 — Unconditional Exemption',
+    });
+    const structuredNotice = (result.structuredContent as Record<string, unknown>).notice;
+    expect(typeof structuredNotice).toBe('string');
+    expect(structuredNotice).toContain('2025-08-14');
+    expect(structuredNotice).toContain('not in the current IRS Business Master File');
+    expect(structuredNotice).toMatch(/does not prove revocation/i);
+    expect(structuredNotice).toMatch(/closures and mergers/i);
+
+    const text = renderText(result.content);
+    expect(text).toContain('**BMF Data Source:** pre_2025_08_14');
+    expect(text).toContain('**BMF Date:** 2025-08-14');
+    expect(text).toContain('**In Current BMF:** No');
+    // Prominent blockquote warning must appear BEFORE the IRS exemption/deductibility lines.
+    const warnIdx = text.indexOf('> ⚠️');
+    const exemptIdx = text.indexOf('**IRS Exemption Status:**');
+    const deductIdx = text.indexOf('**Contributions Deductible:**');
+    expect(warnIdx).toBeGreaterThan(-1);
+    expect(warnIdx).toBeLessThan(deductIdx);
+    expect(warnIdx).toBeLessThan(exemptIdx);
+  });
+
+  it('surfaces current_* BMF currency without a departure warning', async () => {
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi
+        .fn()
+        .mockResolvedValue(makeRawOrgResponse({ data_source: 'current_2026_12_18' })),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const result = await runToolContract(nonprofitGetOrganization, { ein: '53-0196605' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      bmf_data_source: 'current_2026_12_18',
+      bmf_date: '2026-12-18',
+      in_current_bmf: true,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    const text = renderText(result.content);
+    expect(text).toContain('**BMF Data Source:** current_2026_12_18');
+    expect(text).toContain('**BMF Date:** 2026-12-18');
+    expect(text).toContain('**In Current BMF:** Yes');
+    expect(text).not.toContain('not in the current IRS Business Master File');
+  });
+
+  it('preserves xml_backfill with null bmf_date/in_current_bmf and no departure notice', async () => {
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          ein: 942832056,
+          strein: '94-2832056',
+          name: 'Little League Baseball Inc Vallejo Little League',
+          data_source: 'xml_backfill',
+          deductibility_code: null,
+          exempt_organization_status_code: null,
+          foundation_code: null,
+          tax_period: null,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const result = await runToolContract(nonprofitGetOrganization, { ein: '94-2832056' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      bmf_data_source: 'xml_backfill',
+      bmf_date: null,
+      in_current_bmf: null,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    const text = renderText(result.content);
+    expect(text).toContain('**BMF Data Source:** xml_backfill');
+    expect(text).toContain('**In Current BMF:** Unknown');
+    expect(text).not.toContain('not in the current IRS Business Master File');
+  });
+
+  it('handles invalid calendar date and absent organization.data_source safely', async () => {
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi
+        .fn()
+        .mockResolvedValue(makeRawOrgResponse({ data_source: 'pre_2025_02_29' })),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const invalidDate = await runToolContract(nonprofitGetOrganization, { ein: 530196605 });
+    expect(invalidDate.structuredContent).toMatchObject({
+      bmf_data_source: 'pre_2025_02_29',
+      bmf_date: null,
+      in_current_bmf: null,
+    });
+    expect(invalidDate.structuredContent).not.toHaveProperty('notice');
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(makeRawOrgResponse()),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const absent = await runToolContract(nonprofitGetOrganization, { ein: 530196605 });
+    expect(absent.structuredContent).toMatchObject({
+      bmf_data_source: null,
+      bmf_date: null,
+      in_current_bmf: null,
+    });
+    expect(absent.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('composes BMF departure notice and empty-history notice in one enrichment.notice', async () => {
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue({
+        organization: {
+          ein: 10927168,
+          strein: '01-0927168',
+          name: 'Departed Empty Org',
+          data_source: 'pre_2025_08_14',
+          filing_requirement_code: 2,
+          pf_filing_requirement_code: 0,
+        },
+        filings_with_data: [],
+        filings_without_data: [],
+      }),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const result = await runToolContract(nonprofitGetOrganization, { ein: '01-0927168' });
+    expect(result.isError).not.toBe(true);
+    const notice = (result.structuredContent as Record<string, unknown>).notice as string;
+    expect(notice).toContain('not in the current IRS Business Master File');
+    expect(notice).toContain('2025-08-14');
+    expect(notice).toContain('holds no Form 990 for it');
+    expect(notice).toContain('Form 990-N e-Postcards');
+    const text = renderText(result.content);
+    expect(text).toContain('not in the current IRS Business Master File');
+    expect(text).toContain('holds no Form 990 for it');
+  });
+});
+
+describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('makes zero IRS requests and omits newest_efile when include_return_detail is omitted or false', async () => {
+    const efileSpy = vi.spyOn(irsEfileModule, 'getIrsEfileService');
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          data_source: 'current_2026_12_18',
+          latest_object_id: '202611339349306831',
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const omitted = await runToolContract(nonprofitGetOrganization, { ein: 530196605 });
+    expect(omitted.isError).not.toBe(true);
+    expect(Object.hasOwn(omitted.structuredContent as object, 'newest_efile')).toBe(false);
+    expect(renderText(omitted.content)).not.toContain('Newest E-file Detail');
+    expect(efileSpy).not.toHaveBeenCalled();
+
+    const explicitFalse = await runToolContract(nonprofitGetOrganization, {
+      ein: 530196605,
+      include_return_detail: false,
+    });
+    expect(explicitFalse.isError).not.toBe(true);
+    expect(Object.hasOwn(explicitFalse.structuredContent as object, 'newest_efile')).toBe(false);
+    expect(renderText(explicitFalse.content)).not.toContain('Newest E-file Detail');
+    expect(efileSpy).not.toHaveBeenCalled();
+  });
+
+  it('parses Form 990 functional expenses, program_expense_ratio, and people via real IrsEfileService and caches hits', async () => {
+    const objectId = '202611339349306831';
+    const xml = `<?xml version="1.0" encoding="utf-8"?>
+<Return>
+  <ReturnHeader>
+    <TaxPeriodEndDt>2025-06-30</TaxPeriodEndDt>
+    <ReturnTypeCd>990</ReturnTypeCd>
+  </ReturnHeader>
+  <ReturnData>
+    <IRS990>
+      <Form990PartVIISectionAGrp>
+        <PersonNm>MARYANA ISKANDER</PersonNm>
+        <TitleTxt>CHIEF EXECUTIVE OFFICER</TitleTxt>
+        <AverageHoursPerWeekRt>40.00</AverageHoursPerWeekRt>
+        <ReportableCompFromOrgAmt>530923</ReportableCompFromOrgAmt>
+        <ReportableCompFromRltdOrgAmt>0</ReportableCompFromRltdOrgAmt>
+        <OtherCompensationAmt>22437</OtherCompensationAmt>
+      </Form990PartVIISectionAGrp>
+      <Form990PartVIISectionAGrp>
+        <BusinessName>
+          <BusinessNameLine1Txt>ACME *TRUST* CO</BusinessNameLine1Txt>
+          <BusinessNameLine2Txt>INSTITUTIONAL [TRUSTEE]</BusinessNameLine2Txt>
+        </BusinessName>
+        <TitleTxt>TRUSTEE &amp; CUSTODIAN</TitleTxt>
+        <ReportableCompFromOrgAmt>15000</ReportableCompFromOrgAmt>
+      </Form990PartVIISectionAGrp>
+      <TotalFunctionalExpensesGrp>
+        <TotalAmt>189748442</TotalAmt>
+        <ProgramServicesAmt>146283034</ProgramServicesAmt>
+        <ManagementAndGeneralAmt>21645032</ManagementAndGeneralAmt>
+        <FundraisingAmt>21820376</FundraisingAmt>
+      </TotalFunctionalExpensesGrp>
+    </IRS990>
+  </ReturnData>
+</Return>`;
+    const archiveUrl = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_05A.zip';
+    const { fetchImpl, calls } = createIrsRangeFetch({
+      [archiveUrl]: buildTestZip([{ filename: `${objectId}_public.xml`, xml }]),
+    });
+    irsEfileModule.initIrsEfileService({ fetchImpl });
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          ein: 200049703,
+          strein: '20-0049703',
+          name: 'Wikimedia Foundation Org',
+          data_source: 'current_2026_12_18',
+          latest_object_id: objectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const first = await runToolContract(nonprofitGetOrganization, {
+      ein: '20-0049703',
+      include_return_detail: true,
+    });
+    expect(first.isError).not.toBe(true);
+    expect(first.structuredContent).toMatchObject({
+      data_source: expect.stringContaining('IRS Form 990 XML e-file data'),
+      newest_efile: {
+        object_id: objectId,
+        tax_period_end: '2025-06-30',
+        form_type: '990',
+        functional_expenses: {
+          total: 189748442,
+          program_services: 146283034,
+          management_and_general: 21645032,
+          fundraising: 21820376,
+        },
+        program_expense_ratio: 0.771,
+        people: [
+          {
+            name: 'MARYANA ISKANDER',
+            title: 'CHIEF EXECUTIVE OFFICER',
+            hours_per_week: 40,
+            pay_from_organization: 530923,
+            pay_from_related: 0,
+            other_compensation: 22437,
+          },
+          {
+            name: 'ACME *TRUST* CO INSTITUTIONAL [TRUSTEE]',
+            title: 'TRUSTEE & CUSTODIAN',
+            hours_per_week: null,
+            pay_from_organization: 15000,
+            pay_from_related: null,
+            other_compensation: null,
+          },
+        ],
+      },
+    });
+    expect(first.structuredContent).not.toHaveProperty('notice');
+
+    const text = renderText(first.content);
+    expect(text).toContain('## Newest E-file Detail (990, period ending 2025-06-30)');
+    expect(text).toContain(`**Object ID:** ${objectId}`);
+    expect(text).toContain('$189,748,442');
+    expect(text).toContain('$146,283,034');
+    expect(text).toContain('$21,645,032');
+    expect(text).toContain('$21,820,376');
+    expect(text).toContain('**Program Expense Ratio:** 77.1% (0.771)');
+    expect(text).toContain('### Officers, Directors, Trustees, and Key Employees (2)');
+    expect(text).toContain('MARYANA ISKANDER');
+    expect(text).toContain('$530,923');
+    expect(text).toContain('$22,437');
+    // Markdown characters in upstream names must be escaped on content[].
+    expect(text).toContain('ACME \\*TRUST\\* CO INSTITUTIONAL \\[TRUSTEE\\]');
+    expect(text).toContain('TRUSTEE & CUSTODIAN');
+    expect(text).toContain('Related pay: Not reported');
+    expect(text).toContain('IRS Form 990 XML e-file data');
+
+    const irsCallsAfterFirst = calls.length;
+    expect(irsCallsAfterFirst).toBeGreaterThan(0);
+
+    // Repeat call for the same cached object_id issues zero additional IRS HTTP requests.
+    const second = await runToolContract(nonprofitGetOrganization, {
+      ein: '20-0049703',
+      include_return_detail: true,
+    });
+    expect(second.isError).not.toBe(true);
+    expect(calls.length).toBe(irsCallsAfterFirst);
+  });
+
+  it('renders Form 990-EZ and Form 990-PF null functional expenses and form-specific labels without addresses', async () => {
+    const ezObjectId = '202621869349200002';
+    const pfObjectId = '202613179349103631';
+    const ezXml = `<?xml version="1.0" encoding="utf-8"?>
+<Return>
+  <ReturnHeader>
+    <TaxPeriodEndDt>2025-12-31</TaxPeriodEndDt>
+    <ReturnTypeCd>990EZ</ReturnTypeCd>
+  </ReturnHeader>
+  <ReturnData>
+    <IRS990EZ>
+      <OfficerDirectorTrusteeEmplGrp>
+        <PersonNm>JANE DOE</PersonNm>
+        <TitleTxt>PRESIDENT</TitleTxt>
+        <AverageHrsPerWkDevotedToPosRt>5</AverageHrsPerWkDevotedToPosRt>
+        <CompensationAmt>0</CompensationAmt>
+      </OfficerDirectorTrusteeEmplGrp>
+    </IRS990EZ>
+  </ReturnData>
+</Return>`;
+    const pfXml = `<?xml version="1.0" encoding="utf-8"?>
+<Return>
+  <ReturnHeader>
+    <TaxPeriodEndDt>2025-12-31</TaxPeriodEndDt>
+    <ReturnTypeCd>990PF</ReturnTypeCd>
+  </ReturnHeader>
+  <ReturnData>
+    <IRS990PF>
+      <OfficerDirTrstKeyEmplGrp>
+        <PersonNm>ALEX SMITH</PersonNm>
+        <USAddress>
+          <AddressLine1Txt>999 SECRET LANE</AddressLine1Txt>
+          <CityNm>SEATTLE</CityNm>
+        </USAddress>
+        <TitleTxt>VP &amp; CHIEF INVESTMENT OFFICER</TitleTxt>
+        <AverageHrsPerWkDevotedToPosRt>40</AverageHrsPerWkDevotedToPosRt>
+        <CompensationAmt>400000</CompensationAmt>
+        <EmployeeBenefitProgramAmt>15000</EmployeeBenefitProgramAmt>
+        <ExpenseAccountOtherAllwncAmt>2500</ExpenseAccountOtherAllwncAmt>
+      </OfficerDirTrstKeyEmplGrp>
+    </IRS990PF>
+  </ReturnData>
+</Return>`;
+    const ezArchive = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_07A.zip';
+    const pfArchive = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_11D.zip';
+    const { fetchImpl } = createIrsRangeFetch({
+      [ezArchive]: buildTestZip([{ filename: `${ezObjectId}_public.xml`, xml: ezXml }]),
+      [pfArchive]: buildTestZip([{ filename: `${pfObjectId}_public.xml`, xml: pfXml }]),
+    });
+    irsEfileModule.initIrsEfileService({ fetchImpl });
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          ein: 931274250,
+          strein: '93-1274250',
+          name: 'South Douglas Food Bank',
+          data_source: 'current_2026_12_18',
+          latest_object_id: ezObjectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const ezRes = await runToolContract(nonprofitGetOrganization, {
+      ein: '93-1274250',
+      include_return_detail: true,
+    });
+    expect(ezRes.isError).not.toBe(true);
+    expect(ezRes.structuredContent).toMatchObject({
+      newest_efile: {
+        object_id: ezObjectId,
+        tax_period_end: '2025-12-31',
+        form_type: '990-EZ',
+        functional_expenses: null,
+        program_expense_ratio: null,
+        people: [
+          {
+            name: 'JANE DOE',
+            title: 'PRESIDENT',
+            hours_per_week: 5,
+            pay_from_organization: 0,
+            pay_from_related: null,
+            other_compensation: null,
+          },
+        ],
+      },
+    });
+    const ezText = renderText(ezRes.content);
+    expect(ezText).toContain('## Newest E-file Detail (990-EZ, period ending 2025-12-31)');
+    expect(ezText).toContain('Not applicable for 990-EZ');
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          ein: 562618866,
+          strein: '56-2618866',
+          name: 'Gates Foundation',
+          data_source: 'current_2026_12_18',
+          latest_object_id: pfObjectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const pfRes = await runToolContract(nonprofitGetOrganization, {
+      ein: '56-2618866',
+      include_return_detail: true,
+    });
+    expect(pfRes.isError).not.toBe(true);
+    expect(pfRes.structuredContent).toMatchObject({
+      newest_efile: {
+        object_id: pfObjectId,
+        tax_period_end: '2025-12-31',
+        form_type: '990-PF',
+        functional_expenses: null,
+        program_expense_ratio: null,
+        people: [
+          {
+            name: 'ALEX SMITH',
+            title: 'VP & CHIEF INVESTMENT OFFICER',
+            hours_per_week: 40,
+            pay_from_organization: 400000,
+            pay_from_related: null,
+            other_compensation: 17500,
+          },
+        ],
+      },
+    });
+    const pfJson = JSON.stringify(pfRes);
+    expect(pfJson).not.toContain('999 SECRET LANE');
+    const pfText = renderText(pfRes.content);
+    expect(pfText).toContain('## Newest E-file Detail (990-PF, period ending 2025-12-31)');
+    expect(pfText).toContain('VP & CHIEF INVESTMENT OFFICER');
+    expect(pfText).toContain('$17,500');
+    expect(pfText).toContain('Not applicable for 990-PF');
+  });
+
+  it('composes all three notices when pre_*, empty history, and include_return_detail with null latest_object_id coincide', async () => {
+    const efileSpy = vi.spyOn(irsEfileModule, 'getIrsEfileService');
+    const baseAttribution = 'ProPublica Nonprofit Explorer API';
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue({
+        organization: {
+          ein: 910597007,
+          strein: '91-0597007',
+          name: 'Holy Family Parish Catholic Church',
+          data_source: 'pre_2025_08_14',
+          filing_requirement_code: 6,
+          pf_filing_requirement_code: 0,
+          latest_object_id: null,
+        },
+        filings_with_data: [],
+        filings_without_data: [],
+        data_source: baseAttribution,
+      }),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const result = await runToolContract(nonprofitGetOrganization, {
+      ein: '91-0597007',
+      include_return_detail: true,
+    });
+    expect(result.isError).not.toBe(true);
+    expect(efileSpy).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      newest_efile: null,
+      data_source: baseAttribution,
+    });
+    const notice = (result.structuredContent as Record<string, unknown>).notice as string;
+    expect(notice).toContain('not in the current IRS Business Master File');
+    expect(notice).toContain('holds no Form 990 for it');
+    expect(notice).toContain('latest_object_id');
+    const text = renderText(result.content);
+    expect(text).toContain('## Newest E-file Detail');
+    expect(text).toContain('Newest IRS e-file XML detail is unavailable for this organization.');
+  });
+
+  it('degrades to newest_efile: null with a notice on not_found and upstream IRS errors without leaking IRS URLs', async () => {
+    const objectId = '202611339349309999';
+    const baseAttribution = 'ProPublica Nonprofit Explorer API';
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue({
+        ...makeRawOrgResponse({
+          data_source: 'current_2026_12_18',
+          latest_object_id: objectId,
+        }),
+        data_source: baseAttribution,
+      }),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    // Case 1: object_id not found in IRS archives
+    const emptyArchiveUrl = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_05A.zip';
+    const { fetchImpl: notFoundFetch } = createIrsRangeFetch({
+      [emptyArchiveUrl]: buildTestZip([
+        {
+          filename: '202611339349300001_public.xml',
+          xml: '<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd></ReturnHeader></Return>',
+        },
+      ]),
+    });
+    irsEfileModule.initIrsEfileService({ fetchImpl: notFoundFetch });
+
+    const notFoundRes = await runToolContract(nonprofitGetOrganization, {
+      ein: 530196605,
+      include_return_detail: true,
+    });
+    expect(notFoundRes.isError).not.toBe(true);
+    expect(notFoundRes.structuredContent).toMatchObject({
+      newest_efile: null,
+      data_source: baseAttribution,
+    });
+    const nfNotice = (notFoundRes.structuredContent as Record<string, unknown>).notice as string;
+    expect(nfNotice).toContain(objectId);
+    expect(nfNotice).not.toContain('apps.irs.gov');
+    expect(nfNotice).not.toContain('https://');
+
+    // Case 2: upstream HTTP 500 from IRS catalog
+    const failingFetch = vi.fn(async () => new Response('Server Error', { status: 500 }));
+    irsEfileModule.initIrsEfileService({ fetchImpl: failingFetch as unknown as typeof fetch });
+
+    const errRes = await runToolContract(nonprofitGetOrganization, {
+      ein: 530196605,
+      include_return_detail: true,
+    });
+    expect(errRes.isError).not.toBe(true);
+    expect(errRes.structuredContent).toMatchObject({
+      newest_efile: null,
+      data_source: baseAttribution,
+    });
+    const errNotice = (errRes.structuredContent as Record<string, unknown>).notice as string;
+    expect(errNotice).toContain(objectId);
+    expect(errNotice).not.toContain('https://');
+    expect(renderText(errRes.content)).toContain(
+      'Newest IRS e-file XML detail is unavailable for this organization.',
+    );
+  });
+
+  it('propagates caller cancellation as RequestCancelled instead of degrading to newest_efile: null', async () => {
+    const objectId = '202611339349306831';
+    const controller = new AbortController();
+
+    const abortingFetch = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const onAbort = () =>
+            reject(init?.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          queueMicrotask(() => {
+            controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+          });
+        }),
+    );
+    irsEfileModule.initIrsEfileService({ fetchImpl: abortingFetch as unknown as typeof fetch });
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          data_source: 'current_2026_12_18',
+          latest_object_id: objectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const ctx = createMockContext({
+      errors: nonprofitGetOrganization.errors,
+      signal: controller.signal,
+    });
+    const parsedInput = nonprofitGetOrganization.input.parse({
+      ein: 530196605,
+      include_return_detail: true,
+    });
+    await expect(nonprofitGetOrganization.handler(parsedInput, ctx)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    // Also verify through the full tool contract boundary with an in-flight abort.
+    const contractController = new AbortController();
+    const contractAbortFetch = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const onAbort = () =>
+            reject(init?.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          queueMicrotask(() => {
+            contractController.abort(new DOMException('Cancelled by client', 'AbortError'));
+          });
+        }),
+    );
+    irsEfileModule.initIrsEfileService({
+      fetchImpl: contractAbortFetch as unknown as typeof fetch,
+    });
+    const contractRes = await runToolContract(
+      nonprofitGetOrganization,
+      {
+        ein: 530196605,
+        include_return_detail: true,
+      },
+      { context: { signal: contractController.signal } },
+    );
+    expect(contractRes.isError).toBe(true);
+    expect(contractRes.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(JSON.stringify(contractRes.content)).toMatch(/cancel/i);
+  });
+
+  it('renders sparse Form 990 e-file with empty people and zero total functional expenses as Not reported', async () => {
+    const objectId = '202611339349308888';
+    const sparseXml = `<?xml version="1.0" encoding="utf-8"?>
+<Return>
+  <ReturnHeader>
+    <ReturnTypeCd>990</ReturnTypeCd>
+  </ReturnHeader>
+  <ReturnData>
+    <IRS990>
+      <TotalFunctionalExpensesGrp>
+        <TotalAmt>0</TotalAmt>
+      </TotalFunctionalExpensesGrp>
+    </IRS990>
+  </ReturnData>
+</Return>`;
+    const archiveUrl = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_05A.zip';
+    const { fetchImpl } = createIrsRangeFetch({
+      [archiveUrl]: buildTestZip([
+        { filename: `${objectId}_public.xml`, xml: sparseXml, method: ZIP_METHOD_STORED },
+      ]),
+    });
+    irsEfileModule.initIrsEfileService({ fetchImpl });
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          data_source: 'current_2026_12_18',
+          latest_object_id: objectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const res = await runToolContract(nonprofitGetOrganization, {
+      ein: 530196605,
+      include_return_detail: true,
+    });
+    expect(res.isError).not.toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      newest_efile: {
+        object_id: objectId,
+        tax_period_end: null,
+        form_type: '990',
+        functional_expenses: {
+          total: 0,
+          program_services: null,
+          management_and_general: null,
+          fundraising: null,
+        },
+        program_expense_ratio: null,
+        people: [],
+      },
+    });
+    const text = renderText(res.content);
+    expect(text).toContain('## Newest E-file Detail (990, period ending Not on record)');
+    expect(text).toContain('**Program Expense Ratio:** Not reported');
+    expect(text).toContain('### Officers, Directors, Trustees, and Key Employees (0)');
+    expect(text).toContain('*None reported on this return.*');
+  });
+
+  it('isolates cached newest_efile objects from caller mutations across calls', async () => {
+    const objectId = '202611339349306831';
+    const xml = `<Return>
+      <ReturnHeader><TaxPeriodEndDt>2025-06-30</TaxPeriodEndDt><ReturnTypeCd>990</ReturnTypeCd></ReturnHeader>
+      <ReturnData>
+        <IRS990>
+          <Form990PartVIISectionAGrp>
+            <PersonNm>ORIGINAL CEO</PersonNm>
+            <TitleTxt>CEO</TitleTxt>
+            <ReportableCompFromOrgAmt>250000</ReportableCompFromOrgAmt>
+          </Form990PartVIISectionAGrp>
+          <TotalFunctionalExpensesGrp>
+            <TotalAmt>1000000</TotalAmt>
+            <ProgramServicesAmt>800000</ProgramServicesAmt>
+          </TotalFunctionalExpensesGrp>
+        </IRS990>
+      </ReturnData>
+    </Return>`;
+    const archiveUrl = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_05A.zip';
+    const { fetchImpl } = createIrsRangeFetch({
+      [archiveUrl]: buildTestZip([{ filename: `${objectId}_public.xml`, xml }]),
+    });
+    irsEfileModule.initIrsEfileService({ fetchImpl });
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          data_source: 'current_2026_12_18',
+          latest_object_id: objectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const input = nonprofitGetOrganization.input.parse({
+      ein: 530196605,
+      include_return_detail: true,
+    });
+    const callerA = await nonprofitGetOrganization.handler(
+      input,
+      createMockContext({ errors: nonprofitGetOrganization.errors }),
+    );
+    expect(callerA.newest_efile).not.toBeNull();
+    callerA.newest_efile!.functional_expenses!.total = 999;
+    callerA.newest_efile!.people[0]!.name = 'CORRUPTED';
+    callerA.newest_efile!.people.pop();
+
+    const callerB = await nonprofitGetOrganization.handler(
+      input,
+      createMockContext({ errors: nonprofitGetOrganization.errors }),
+    );
+    expect(callerB.newest_efile?.functional_expenses?.total).toBe(1_000_000);
+    expect(callerB.newest_efile?.people).toHaveLength(1);
+    expect(callerB.newest_efile?.people[0]?.name).toBe('ORIGINAL CEO');
+  });
+
+  it('renders Not applicable for 990T on functional expenses and program expense ratio for non-990 form types', () => {
+    const text = renderText(
+      nonprofitGetOrganization.format!(
+        makeFormatOutput({
+          newest_efile: {
+            object_id: '202611339349306831',
+            tax_period_end: '2025-12-31',
+            form_type: '990T',
+            functional_expenses: null,
+            program_expense_ratio: null,
+            people: [],
+          },
+        }),
+      ),
+    );
+    expect(text).toContain('**Functional Expenses:** Not applicable for 990T');
+    expect(text).toContain('**Program Expense Ratio:** Not applicable for 990T');
+  });
+
+  it('omits transport implementation wording from include_return_detail and avoids double punctuation in e-file unavailable notices', async () => {
+    expect(nonprofitGetOrganization.input.shape.include_return_detail.description).not.toMatch(
+      /HTTP byte ranges/i,
+    );
+
+    const oldObjectId = '201611009349300001';
+    const archiveUrl = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/2026_TEOS_XML_05A.zip';
+    const { fetchImpl } = createIrsRangeFetch({
+      [archiveUrl]: buildTestZip([
+        {
+          filename: '202611339349306831_public.xml',
+          xml: '<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd></ReturnHeader></Return>',
+        },
+      ]),
+    });
+    irsEfileModule.initIrsEfileService({ fetchImpl });
+
+    vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
+      search: vi.fn(),
+      getOrganization: vi.fn().mockResolvedValue(
+        makeRawOrgResponse({
+          data_source: 'current_2026_12_18',
+          latest_object_id: oldObjectId,
+        }),
+      ),
+    } as unknown as svcModule.NonprofitExplorerService);
+
+    const res = await runToolContract(nonprofitGetOrganization, {
+      ein: 530196605,
+      include_return_detail: true,
+    });
+    const notice = (res.structuredContent as Record<string, unknown>).notice as string;
+    expect(notice).toContain('(No IRS Form 990 XML archives are listed for filing year 2016);');
+    expect(notice).not.toContain('.);');
   });
 });
