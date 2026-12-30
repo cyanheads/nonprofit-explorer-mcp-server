@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-30
+
+Adds nonprofit_get_grants for itemized IRS Form 990 and 990-PF e-file grants, opt-in newest e-file functional expenses and officer pay plus EO BMF currency on nonprofit_get_organization, and Form 990-PF revenue line fixes on nonprofit_get_filings.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-14
 
 Filing histories now show more revenue sources on Forms 990 and 990-EZ and distinguish foundation disbursements from required distributions on Form 990-PF.

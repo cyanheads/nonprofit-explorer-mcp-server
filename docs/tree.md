@@ -1,6 +1,6 @@
 # nonprofit-explorer-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 07:27:36
+Generated on: 2026-12-30 08:45:17
 
 ```text
 nonprofit-explorer-mcp-server/
@@ -28,6 +28,7 @@ nonprofit-explorer-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   ├── current-eligibility-verification.md
