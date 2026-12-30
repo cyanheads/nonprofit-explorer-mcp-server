@@ -58,6 +58,7 @@ export interface RawFiling {
   grsincfndrsng?: number | null;
   grsincgaming?: number | null;
   grsprft?: number | null;
+  grsprofitbus?: number | null;
   grsrevnuefndrsng?: number | null;
   intrstrvnue?: number | null;
   invstmntinc?: number | null;
@@ -70,6 +71,7 @@ export interface RawFiling {
   netincsales?: number | null;
   netinvstinc?: number | null;
   netrntlinc?: number | null;
+  otherincamt?: number | null;
   othrevnue?: number | null;
   othrinvstinc?: number | null;
   othrsalwages?: number | null;
@@ -84,6 +86,8 @@ export interface RawFiling {
   totassetsend?: number | null;
   totcntrbgfts?: number | null;
   totcntrbs?: number | null;
+  totexcapgn?: number | null;
+  totexcapls?: number | null;
   totexpnsexempt?: number | null;
   totfuncexpns?: number | null;
   totliabend?: number | null;
@@ -119,7 +123,11 @@ export interface RawOrganization {
   affiliation_code?: number | null;
   asset_amount?: number | null;
   city?: string | null;
-  data_source?: string;
+  /**
+   * ProPublica's BMF provenance marker (e.g., `"current_2026_12_18"`, `"pre_2025_08_14"`, or
+   * `"xml_backfill"`). Distinct from top-level `RawOrgResponse.data_source` attribution text.
+   */
+  data_source?: string | null;
   /** IRS BMF deductibility of contributions: 1 = yes, 2 = no, 4 = yes by treaty. */
   deductibility_code?: number | null;
   ein?: number;

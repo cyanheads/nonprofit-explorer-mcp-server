@@ -187,13 +187,13 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               .number()
               .nullable()
               .describe(
-                'Net rental income or loss in USD, 990 VIII 6d (netrntlinc). Null when unextracted or inapplicable to EZ/PF.',
+                'Net rental income or loss in USD, 990 VIII 6d (netrntlinc). Not extracted on 990-PF (Part I line 5b; distinct from gross rents); inapplicable to 990-EZ.',
               ),
             net_gain_from_asset_sales: z
               .number()
               .nullable()
               .describe(
-                'Net gain or loss on asset sales excluding inventory in USD, 990 VIII 7d (netgnls) or EZ I 5c (gnsaleofastothr). Null when unextracted or inapplicable to PF.',
+                'Net gain or loss on asset sales excluding inventory in USD: 990 VIII 7d (netgnls), EZ I 5c (gnsaleofastothr), or PF I 6a column (a) (totexcapgn/totexcapls). Null when unextracted, incomplete, or conflicting.',
               ),
             gaming_gross: z
               .number()
@@ -217,7 +217,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               .number()
               .nullable()
               .describe(
-                'Inventory sales less cost of goods sold in USD, 990 VIII 10c (netincsales) or EZ I 7c (grsprft). Null when unextracted or inapplicable to PF.',
+                'Inventory sales less cost of goods sold in USD: 990 VIII 10c (netincsales), EZ I 7c (grsprft), or PF I 10c column (a) (grsprofitbus). Null when unextracted.',
               ),
             membership_dues: z
               .number()
@@ -229,13 +229,13 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               .number()
               .nullable()
               .describe(
-                'Other revenue in USD, 990 VIII 11e (miscrevtot11e) or EZ I 8 (othrevnue). Null when unextracted or inapplicable to PF.',
+                'Other revenue in USD: 990 VIII 11e (miscrevtot11e), EZ I 8 (othrevnue), or PF I 11 column (a) (otherincamt). Null when unextracted.',
               ),
             other_salaries_and_wages: z
               .number()
               .nullable()
               .describe(
-                '990 Part IX line 7A, othrsalwages, USD. Null when unextracted or inapplicable to EZ/PF.',
+                '990 Part IX line 7A, othrsalwages, USD. Not extracted on 990-PF (Part I line 14); inapplicable to 990-EZ.',
               ),
             payroll_taxes: z
               .number()
@@ -371,7 +371,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               })
               .nullable()
               .describe(
-                'Always null against the current data source. ProPublica returns no Form 990 Part IX column (B) program-service expense total, and the functional allocation across program, management, and fundraising cannot be reconstructed from the fields it does return. Read Part IX of the source return for that period. Use its PDF or the newest rendered e-file from nonprofit_get_organization after verifying its period.',
+                'Always null on historical ProPublica extracts. ProPublica returns no Form 990 Part IX column (B) program-service expense total, and the functional allocation across program, management, and fundraising cannot be reconstructed from the fields it does return. For the newest Form 990 e-file, call nonprofit_get_organization with include_return_detail: true (after verifying its period). For earlier years, read Part IX of that period’s source return PDF.',
               ),
             executive_compensation: z
               .object({
@@ -615,9 +615,11 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       lines.push(`**Net Assets (EoY):** ${money(f.net_assets)}`);
 
       const inapplicable = f.form_type_note ? 'Unknown form type' : notApplicableFor(f.form_type);
+      const knownForm = f.form_type_note ? inapplicable : NOT_EXTRACTED;
       const only990 = f.form_type === '990' && !f.form_type_note ? NOT_EXTRACTED : inapplicable;
       const onlyEz = f.form_type === '990-EZ' ? NOT_EXTRACTED : inapplicable;
       const nonPf = f.form_type === '990-PF' || f.form_type_note ? inapplicable : NOT_EXTRACTED;
+      const nonEz = f.form_type === '990-EZ' || f.form_type_note ? inapplicable : NOT_EXTRACTED;
       lines.push('');
       lines.push('### Revenue Breakdown');
       lines.push(`**Contributions & Grants:** ${money(f.contributions_and_grants)}`);
@@ -627,11 +629,11 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
         `**Tax-Exempt Bond Investment Income:** ${money(f.tax_exempt_bond_investment_income, only990)}`,
       );
       lines.push(`**Royalties:** ${money(f.royalties, only990)}`);
-      lines.push(`**Net Rental Income:** ${money(f.net_rental_income, only990)}`);
-      lines.push(`**Net Gain from Asset Sales:** ${money(f.net_gain_from_asset_sales, nonPf)}`);
-      lines.push(`**Net Inventory Sales:** ${money(f.net_inventory_sales, nonPf)}`);
+      lines.push(`**Net Rental Income:** ${money(f.net_rental_income, nonEz)}`);
+      lines.push(`**Net Gain from Asset Sales:** ${money(f.net_gain_from_asset_sales, knownForm)}`);
+      lines.push(`**Net Inventory Sales:** ${money(f.net_inventory_sales, knownForm)}`);
       lines.push(`**Membership Dues:** ${money(f.membership_dues, onlyEz)}`);
-      lines.push(`**Other Revenue:** ${money(f.other_revenue, nonPf)}`);
+      lines.push(`**Other Revenue:** ${money(f.other_revenue, knownForm)}`);
       const pfAbsent = f.form_type === '990-PF' ? NOT_EXTRACTED : inapplicable;
       lines.push('');
       lines.push('### 990-PF Foundation Financials');
@@ -671,7 +673,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
 
       lines.push('');
       lines.push('### Salaries and Fundraising');
-      lines.push(`**Other Salaries & Wages:** ${money(f.other_salaries_and_wages, only990)}`);
+      lines.push(`**Other Salaries & Wages:** ${money(f.other_salaries_and_wages, nonEz)}`);
       lines.push(`**Payroll Taxes:** ${money(f.payroll_taxes, only990)}`);
       lines.push(
         `**Professional Fundraising Fees:** ${money(f.professional_fundraising_fees, only990)}`,
@@ -732,12 +734,13 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       lines.push(`## Notes applying to every ${form} extracted filing above${scope}`);
       lines.push(
         form === '990'
-          ? 'Program Expense Ratio: Not derivable from this data source — ProPublica returns no Form 990 Part IX program-service expense total. Read Part IX of the source return for the relevant period to find the program, management, and fundraising split.'
+          ? 'Program Expense Ratio: Not derivable from this data source — ProPublica returns no Form 990 Part IX program-service expense total. For the newest Form 990 e-file, call nonprofit_get_organization with include_return_detail: true (verify its reporting period); for earlier years, read Part IX of the source return for that period to find the program, management, and fundraising split.'
           : `Program Expense Ratio: Not derivable from this data source — ${form} does not contain the Form 990 Part IX functional allocation across program, management, and fundraising.`,
       );
       if (form === '990-PF') {
         lines.push(
           '990-PF investment income is Part I column (a), lines 3–4: savings interest plus dividends and securities interest; excludes capital gains, rents, and net investment income. Both components must be extracted. The distributable amount is a payout requirement, not actual payments or a compliance measure.',
+          'Part I column (a) also reports net gain or loss on asset sales (6a), net inventory sales (10c), and other revenue (11). Net rental income (5b) and other employee salaries and wages (14) exist on Form 990-PF but are not extracted. Null applicable figures mean not extracted.',
           'Grants paid are per books. Charitable disbursements use the cash basis (I 26(d)). Neither figure alone establishes qualifying distributions.',
           'On newer / older forms, minimum investment return appears at IX 6 / X 6 and the distributable amount at X 7 / XI 7. This year’s undistributed income (XII 6f / XIII 6f, column (d)) is due by the end of the following year. The section 4942 question (VI-B 2a / VII-B 2a) covers prior years.',
         );

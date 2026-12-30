@@ -435,16 +435,21 @@ describe('form-specific financial wire data', () => {
                 txexmptbndsproceeds: 0,
                 royaltsinc: 0,
                 netrntlinc: 0,
+                grsrents: 0,
                 netgnls: 0,
                 gnsaleofastothr: 0,
+                totexcapgn: 0,
+                totexcapls: 0,
                 grsincgaming: 0,
                 lessdirgaming: 0,
                 netincgaming: 0,
                 netincsales: 0,
                 grsprft: 0,
+                grsprofitbus: 0,
                 duesassesmnts: 0,
                 miscrevtot11e: 0,
                 othrevnue: 0,
+                otherincamt: 0,
                 fairmrktvalamt: 0,
                 netinvstinc: 0,
               },
@@ -468,13 +473,13 @@ describe('form-specific financial wire data', () => {
             tax_exempt_bond_investment_income: formtype === 0 ? 0 : null,
             royalties: formtype === 0 ? 0 : null,
             net_rental_income: formtype === 0 ? 0 : null,
-            net_gain_from_asset_sales: formtype === 2 ? null : 0,
+            net_gain_from_asset_sales: 0,
             gaming_gross: formtype === 2 ? null : 0,
             gaming_direct_expenses: formtype === 0 ? 0 : null,
             gaming_net: formtype === 0 ? 0 : null,
-            net_inventory_sales: formtype === 2 ? null : 0,
+            net_inventory_sales: 0,
             membership_dues: formtype === 1 ? 0 : null,
-            other_revenue: formtype === 2 ? null : 0,
+            other_revenue: 0,
             fair_market_value_assets: formtype === 2 ? 0 : null,
             net_investment_income: formtype === 2 ? 0 : null,
           },
@@ -487,6 +492,21 @@ describe('form-specific financial wire data', () => {
       expect(text).toContain('**Net Assets (EoY):** $0');
       expect(text).toContain('**Contributions & Grants:** $0');
       expect(text).toContain('**Investment Income:** $0');
+      expect(text).toContain('**Net Gain from Asset Sales:** $0');
+      expect(text).toContain('**Net Inventory Sales:** $0');
+      expect(text).toContain('**Other Revenue:** $0');
+      expect(text).toContain(
+        formtype === 0
+          ? '**Net Rental Income:** $0'
+          : formtype === 1
+            ? '**Net Rental Income:** Not applicable for 990-EZ'
+            : '**Net Rental Income:** Not extracted',
+      );
+      expect(text).toContain(
+        formtype === 1
+          ? '**Other Salaries & Wages:** Not applicable for 990-EZ'
+          : '**Other Salaries & Wages:** Not extracted',
+      );
       expect(text).toContain(
         formtype === 2 ? '**Prior Years’ Undistributed Income:** No' : '**Gaming Gross:** $0',
       );
@@ -516,6 +536,9 @@ describe('form-specific financial wire data', () => {
     grsprft: 4348,
     duesassesmnts: 21845,
     othrevnue: 21,
+    totexcapgn: 107,
+    grsprofitbus: 108,
+    otherincamt: 109,
   };
   const pf = {
     formtype: 2,
@@ -530,8 +553,18 @@ describe('form-specific financial wire data', () => {
     prgmservrev: 206,
     invstmntinc: 207,
     othrinvstinc: 208,
+    netgnls: 209,
+    netincsales: 210,
+    miscrevtot11e: 211,
+    netrntlinc: 212,
+    othrsalwages: 213,
+    grsrents: 739314,
     intrstrvnue: 2,
     dividndsamt: 3,
+    totexcapgn: 309983743,
+    totexcapls: 0,
+    grsprofitbus: 11389033,
+    otherincamt: 103539584,
     contrpdpbks: 7200556970,
     distribamt: 159411117,
     totexpnsexempt: 7793604635,
@@ -560,6 +593,11 @@ describe('form-specific financial wire data', () => {
           contributions_and_grants: 17,
           program_service_revenue: null,
           investment_income: 5,
+          net_rental_income: null,
+          net_gain_from_asset_sales: 309983743,
+          net_inventory_sales: 11389033,
+          other_revenue: 103539584,
+          other_salaries_and_wages: null,
           grants_paid: 7200556970,
           distributable_amount: 159411117,
           charitable_disbursements: 7793604635,
@@ -575,6 +613,7 @@ describe('form-specific financial wire data', () => {
           contributions_and_grants: 9405,
           program_service_revenue: 43106,
           investment_income: 9178,
+          net_rental_income: null,
           net_gain_from_asset_sales: -19,
           gaming_gross: 6593,
           net_inventory_sales: 4348,
@@ -590,6 +629,10 @@ describe('form-specific financial wire data', () => {
     expect(text).toContain('**Minimum Investment Return:** $7,592,443');
     expect(text).toContain('**Undistributed Income:** $0');
     expect(text).toContain('**Prior Years’ Undistributed Income:** No');
+    expect(text).toContain('**Net Gain from Asset Sales:** $309,983,743');
+    expect(text).toContain('**Net Inventory Sales:** $11,389,033');
+    expect(text).toContain('**Other Revenue:** $103,539,584');
+    expect(text).not.toContain('739,314');
     expect(text).toContain('**Net Gain from Asset Sales:** $-19');
     expect(text).toContain('**Gaming Gross:** $6,593');
     expect(text).toContain('**Net Inventory Sales:** $4,348');
@@ -643,6 +686,81 @@ describe('form-specific financial wire data', () => {
     expect(JSON.stringify(result.content)).toContain(
       `**Investment Income:** ${expected === null ? 'Not extracted' : '$0'}`,
     );
+  });
+
+  it('preserves negative PF losses and rejects half-missing or conflicting PF capital gain/loss on the wire', async () => {
+    http.route({
+      match: ORG_URL,
+      respond: () =>
+        Response.json({
+          ...orgProfile,
+          filings_with_data: [
+            {
+              formtype: 2,
+              tax_prd_yr: 2024,
+              tax_prd: 202412,
+              totexcapgn: 0,
+              totexcapls: -63_045_327,
+              grsprofitbus: -1_250,
+              otherincamt: -19,
+            },
+            {
+              formtype: 2,
+              tax_prd_yr: 2023,
+              tax_prd: 202312,
+              totexcapgn: 0,
+              totexcapls: null,
+              grsprofitbus: null,
+              otherincamt: null,
+            },
+            {
+              formtype: 2,
+              tax_prd_yr: 2022,
+              tax_prd: 202212,
+              totexcapgn: 1_000,
+              totexcapls: -500,
+              grsrents: 1_043_819,
+            },
+          ],
+        }),
+    });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        {
+          tax_prd_yr: 2024,
+          net_gain_from_asset_sales: -63_045_327,
+          net_inventory_sales: -1_250,
+          other_revenue: -19,
+          net_rental_income: null,
+          other_salaries_and_wages: null,
+        },
+        {
+          tax_prd_yr: 2023,
+          net_gain_from_asset_sales: null,
+          net_inventory_sales: null,
+          other_revenue: null,
+          net_rental_income: null,
+          other_salaries_and_wages: null,
+        },
+        {
+          tax_prd_yr: 2022,
+          net_gain_from_asset_sales: null,
+          net_inventory_sales: null,
+          other_revenue: null,
+          net_rental_income: null,
+          other_salaries_and_wages: null,
+        },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('**Net Gain from Asset Sales:** $-63,045,327');
+    expect(text).toContain('**Net Inventory Sales:** $-1,250');
+    expect(text).toContain('**Other Revenue:** $-19');
+    expect(text).toContain('**Net Gain from Asset Sales:** Not extracted');
+    expect(text).toContain('**Net Rental Income:** Not extracted');
+    expect(text).toContain('**Other Salaries & Wages:** Not extracted');
+    expect(text).not.toContain('1,043,819');
   });
 
   it.each([
@@ -811,7 +929,7 @@ describe('NonprofitExplorerService.search — state filter', () => {
     },
   );
 
-  it.each(['0', '11', 'AA', 'K3', 'K310Z', 'food', 'K31\n', 'K31\nA6AI', 'constructor'])(
+  it.each(['0', '11', 'AA', 'K3', 'K310Z', 'food', 'K31\nA6AI', 'constructor'])(
     'rejects invalid NTEE %s before fetching',
     async (ntee_category) => {
       const result = await runToolContract(nonprofitSearchOrganizations, {
@@ -832,6 +950,17 @@ describe('NonprofitExplorerService.search — state filter', () => {
       expect(http.calls).toHaveLength(0);
     },
   );
+
+  it('trims surrounding whitespace on NTEE codes via framework padded_string repair', async () => {
+    http.route({ match: SEARCH_URL, respond: () => Response.json(populatedPage) });
+    const result = await runToolContract(nonprofitSearchOrganizations, {
+      query: '',
+      ntee_category: ' K31\n',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ active_filters: { ntee_category: '5' } });
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('ntee[id]')).toBe('5');
+  });
   /**
    * ProPublica honors `state[id]` only on an exact uppercase match and silently answers
    * anything else with the unfiltered national set (HTTP 200). The two routes below

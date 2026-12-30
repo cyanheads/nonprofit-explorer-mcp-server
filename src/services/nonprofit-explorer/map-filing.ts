@@ -46,6 +46,19 @@ function buildExecComp(filing: RawFiling): {
   };
 }
 
+/**
+ * Combine 990-PF Part I line 6a column (a) gain (`totexcapgn >= 0`) and loss (`totexcapls <= 0`).
+ * A single `0` with the opposite side absent cannot rule out a nonzero value on the missing side.
+ */
+function pfNetAssetSaleGain(filing: RawFiling): number | null {
+  const gain = filing.totexcapgn ?? null;
+  const loss = filing.totexcapls ?? null;
+  if (gain !== null && gain > 0) return loss === null || loss === 0 ? gain : null;
+  if (loss !== null && loss < 0) return gain === null || gain === 0 ? loss : null;
+  if (gain === 0 && loss === 0) return 0;
+  return null;
+}
+
 /** Preserve the historical 990 display fallback without using it to select additional lines. */
 export function mapFiling(f: RawFiling) {
   const form = formTypeLabel(f.formtype);
@@ -78,13 +91,15 @@ export function mapFiling(f: RawFiling) {
     tax_exempt_bond_investment_income: full ? (f.txexmptbndsproceeds ?? null) : null,
     royalties: full ? (f.royaltsinc ?? null) : null,
     net_rental_income: full ? (f.netrntlinc ?? null) : null,
-    net_gain_from_asset_sales: (full ? f.netgnls : ez ? f.gnsaleofastothr : null) ?? null,
+    net_gain_from_asset_sales:
+      (full ? f.netgnls : ez ? f.gnsaleofastothr : pf ? pfNetAssetSaleGain(f) : null) ?? null,
     gaming_gross: full || ez ? (f.grsincgaming ?? null) : null,
     gaming_direct_expenses: full ? (f.lessdirgaming ?? null) : null,
     gaming_net: full ? (f.netincgaming ?? null) : null,
-    net_inventory_sales: (full ? f.netincsales : ez ? f.grsprft : null) ?? null,
+    net_inventory_sales:
+      (full ? f.netincsales : ez ? f.grsprft : pf ? f.grsprofitbus : null) ?? null,
     membership_dues: ez ? (f.duesassesmnts ?? null) : null,
-    other_revenue: (full ? f.miscrevtot11e : ez ? f.othrevnue : null) ?? null,
+    other_revenue: (full ? f.miscrevtot11e : ez ? f.othrevnue : pf ? f.otherincamt : null) ?? null,
     grants_paid: pf ? (f.contrpdpbks ?? null) : null,
     distributable_amount: pf ? (f.distribamt ?? null) : null,
     charitable_disbursements: pf ? (f.totexpnsexempt ?? null) : null,
