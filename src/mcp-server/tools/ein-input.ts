@@ -1,5 +1,5 @@
 /**
- * @fileoverview EIN input shared by the organization and filing lookups.
+ * @fileoverview EIN input shared by the organization, filing, and grant lookups.
  * @module mcp-server/tools/ein-input
  */
 

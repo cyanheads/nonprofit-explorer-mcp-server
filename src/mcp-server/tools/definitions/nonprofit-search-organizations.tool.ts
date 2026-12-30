@@ -30,7 +30,7 @@ const NTEE_GROUPS = ['A', 'B', 'CD', 'EFGH', 'IJKLMNOP', 'Q', 'RSTUVW', 'X', 'Y'
 export const nonprofitSearchOrganizations = tool('nonprofit_search_organizations', {
   title: 'Search Nonprofits',
   description:
-    'Search 1.8M+ IRS-recognized tax-exempt organizations by name, keyword, city, or phrase. For a name-and-city search, prefix each word with + (e.g., "+opera +seattle"). Optionally narrow by US state, NTEE major sector (1–10), or 501(c) subsection type. Returns EINs — pass them to nonprofit_get_organization or nonprofit_get_filings for details. Results are paginated at 25 per page; use the page parameter and num_pages to paginate. Total results cap at 10,000 in the API; if total_results === 10000 the actual count may be higher. A zero-match query and a page past the last one both return an empty organizations array with a notice rather than an error; only a page whose offset reaches that 10,000 cap is refused. Data from ProPublica Nonprofit Explorer, sourced from IRS Form 990 filings.',
+    'Search 1.8M+ IRS-recognized tax-exempt organizations by name, keyword, city, or phrase. For a name-and-city search, prefix each word with + (e.g., "+opera +seattle"). Optionally narrow by US state, NTEE major sector (1–10), or 501(c) subsection type. Returns EINs — pass them to nonprofit_get_organization, nonprofit_get_filings, or nonprofit_get_grants for details. Results are paginated at 25 per page; use the page parameter and num_pages to paginate. Total results cap at 10,000 in the API; if total_results === 10000 the actual count may be higher. A zero-match query and a page past the last one both return an empty organizations array with a notice rather than an error; only a page whose offset reaches that 10,000 cap is refused. Data from ProPublica Nonprofit Explorer, sourced from IRS Form 990 filings.',
   annotations: { readOnlyHint: true },
 
   input: z.object({
@@ -123,7 +123,7 @@ export const nonprofitSearchOrganizations = tool('nonprofit_search_organizations
             ein: z
               .number()
               .describe(
-                'Employer Identification Number — use with nonprofit_get_organization and nonprofit_get_filings.',
+                'Employer Identification Number — use with nonprofit_get_organization, nonprofit_get_filings, and nonprofit_get_grants.',
               ),
             strein: z.string().describe('EIN in "XX-XXXXXXX" format (preserves leading zeros).'),
             name: z.string().describe('Legal org name per IRS.'),

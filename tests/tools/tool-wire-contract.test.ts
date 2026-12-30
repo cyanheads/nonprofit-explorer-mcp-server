@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nonprofitGetFilings } from '@/mcp-server/tools/definitions/nonprofit-get-filings.tool.js';
+import { nonprofitGetGrants } from '@/mcp-server/tools/definitions/nonprofit-get-grants.tool.js';
 import { nonprofitGetOrganization } from '@/mcp-server/tools/definitions/nonprofit-get-organization.tool.js';
 import { nonprofitSearchOrganizations } from '@/mcp-server/tools/definitions/nonprofit-search-organizations.tool.js';
 import * as svcModule from '@/services/nonprofit-explorer/nonprofit-explorer-service.js';
@@ -50,6 +51,7 @@ describe('tool wire contract', () => {
     { tool: nonprofitSearchOrganizations, valid: { query: 'red cross', page: 0 } },
     { tool: nonprofitGetOrganization, valid: { ein: 530196605 } },
     { tool: nonprofitGetFilings, valid: { ein: 530196605 } },
+    { tool: nonprofitGetGrants, valid: { ein: 530196605 } },
   ])('$tool.name', ({ tool, valid }) => {
     it('names the unrecognized argument key rather than stripping it', () => {
       const parsed = tool.input.safeParse({ ...valid, querry: 'red cross' });
