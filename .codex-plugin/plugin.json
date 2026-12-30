@@ -1,7 +1,7 @@
 {
   "name": "nonprofit-explorer-mcp-server",
   "version": "0.4.1",
-  "description": "Search and explore 1.8M+ US nonprofits, fetch Form 990 financials, and access IRS filing history via MCP. STDIO or Streamable HTTP.",
+  "description": "Search 1.8M+ US nonprofits, fetch Form 990 financials, officer pay, and itemized grants via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,8 +14,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "nonprofit-explorer-mcp-server",
-    "shortDescription": "Search and explore 1.8M+ US nonprofits, fetch Form 990 financials, and access IRS filing history via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Search and explore 1.8M+ US nonprofits, fetch Form 990 financials, and access IRS filing history via MCP. STDIO or Streamable HTTP.",
+    "shortDescription": "Search 1.8M+ US nonprofits, fetch Form 990 financials, officer pay, and itemized grants via MCP. STDIO or Streamable HTTP.",
+    "longDescription": "Search 1.8M+ US nonprofits, fetch Form 990 financials, officer pay, and itemized grants via MCP. STDIO or Streamable HTTP.",
     "developerName": "cyanheads",
     "category": "data",
     "capabilities": ["Read"],

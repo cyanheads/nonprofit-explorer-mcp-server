@@ -7,8 +7,9 @@
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
 | `nonprofit_search_organizations` | Search 1.8M+ tax-exempt orgs by name/keyword with optional state, NTEE sector, and 501(c) type filters. Returns EINs for use with other tools. | `query`, `state`, `ntee_category`, `subsection_code`, `page` | `readOnlyHint: true` |
-| `nonprofit_get_organization` | Profile by EIN: legal identity, IRS classification and filing requirements, newest-return metadata, and latest extracted financial snapshot. | `ein` | `readOnlyHint: true, idempotentHint: true` |
+| `nonprofit_get_organization` | Profile by EIN: legal identity, IRS classification and BMF currency, filing requirements, newest-return metadata, latest extracted snapshot, and opt-in newest e-file functional expenses and named officer pay. | `ein`, `include_return_detail` | `readOnlyHint: true, idempotentHint: true` |
 | `nonprofit_get_filings` | Form 990 history with financials, fundraising figures, executive compensation, and source PDF links. | `ein`, `from_year`, `to_year` | `readOnlyHint: true, idempotentHint: true` |
+| `nonprofit_get_grants` | Itemized grants from the newest IRS Form 990 (Schedule I Part II) or 990-PF (Part XIV) e-file XML return, sorted by amount with filters and pagination. | `ein`, `recipient`, `purpose`, `limit`, `offset` | `readOnlyHint: true, idempotentHint: true` |
 
 ### Resources
 
@@ -47,9 +48,10 @@ The profile and filing history link to source PDFs where available. Figures come
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `nonprofit-explorer-service` | ProPublica Nonprofit Explorer API v2 | All three tools |
+| `nonprofit-explorer-service` | ProPublica Nonprofit Explorer API v2 | All four tools |
+| `irs-efile-service` | IRS Form 990 XML e-file downloads (`apps.irs.gov`) via HTTP byte ranges + three-tier `BoundedCache` | `nonprofit_get_organization` (`include_return_detail: true`), `nonprofit_get_grants` |
 
-Single service; all three tools share one HTTP client and one retry boundary. No auth state to manage.
+Two services: all four tools share `nonprofit-explorer-service`'s single HTTP client and retry boundary, while `nonprofit_get_organization` (`include_return_detail: true`) and `nonprofit_get_grants` also share `irs-efile-service`'s byte-range ZIP reader and three-tier `BoundedCache`. No auth state to manage.
 
 **Service methods:**
 - `search(params)` → raw search response
@@ -83,6 +85,8 @@ The framework's `OTEL_*` and transport vars still apply as always.
 2. `nonprofit_search_organizations` tool (no deps beyond service)
 3. `nonprofit_get_organization` tool
 4. `nonprofit_get_filings` tool (needs org profile for formtype context)
+5. Service: `src/services/irs-efile/irs-efile-service.ts` (shared byte-range ZIP reader, Deflate64 decoder, linear XML parser, and three-tier `BoundedCache`)
+6. `nonprofit_get_organization` opt-in `include_return_detail` and `nonprofit_get_grants` tool
 
 Each step is independently testable.
 
@@ -210,11 +214,12 @@ errors: [
 
 **Upstream call:** `GET /organizations/{ein}.json`
 
-Both lookups share [einInput](../src/mcp-server/tools/ein-input.ts). Positive integers pass through. Nine-digit strings accept one optional hyphen or whitespace character after the first two digits and surrounding whitespace. Validation precedes conversion so an extra separator fails before any lookup. ProPublica uses the integer as its key. The formatted `strein` retains leading zeros.
+All three EIN lookups (`nonprofit_get_organization`, `nonprofit_get_filings`, and `nonprofit_get_grants`) share [einInput](../src/mcp-server/tools/ein-input.ts). Positive integers pass through. Nine-digit strings accept one optional hyphen or whitespace character after the first two digits and surrounding whitespace. Validation precedes conversion so an extra separator fails before any lookup. ProPublica uses the integer as its key. The formatted `strein` retains leading zeros.
 
 ```ts
 z.object({
   ein: einInput,
+  include_return_detail: z.boolean().default(false),
 })
 ```
 
@@ -245,6 +250,9 @@ z.object({
   affiliation: string | null;    // IRS affiliation_code; does not establish group-return inclusion
   group_exemption_number: number | null; // exemption_number; zero means none assigned
   bmf_tax_period: string | null;  // Month ending the BMF return period, represented as YYYY-MM-01
+  bmf_data_source: string | null; // Raw organization.data_source tag ("current_YYYY_MM_DD", "pre_YYYY_MM_DD", "xml_backfill", etc.)
+  bmf_date: string | null;        // Calendar-validated YYYY-MM-DD parsed from current_* or pre_* (cutoff date for pre_*)
+  in_current_bmf: boolean | null; // true for current_*, false for pre_* (departure caveat on both surfaces), null for xml_backfill/unknown/missing
   latest_object_id: string | null; // Exact IRS e-file object identifier supplied by ProPublica
   latest_full_text_url: string | null; // Check the period in this viewer before using it for a historical return
   latest_return: {
@@ -264,9 +272,29 @@ z.object({
     net_assets: number | null;    // totnetassetend (990), totnetassetsend (990-EZ), tfundnworth (990-PF)
     pdf_url: string | null;       // Source Form 990 PDF (may be null for some IRS batches)
   } | null;
+  newest_efile?: {                // Present only when include_return_detail: true; null with composed notice if unavailable
+    object_id: string;
+    tax_period_end: string | null;
+    form_type: string | null;
+    functional_expenses: {
+      total: number | null;
+      program_services: number | null;
+      management_and_general: number | null;
+      fundraising: number | null;
+    } | null;                     // Form 990 TotalFunctionalExpensesGrp; null on 990-EZ / 990-PF
+    program_expense_ratio: number | null; // 3-decimal ratio when total > 0 and program_services present
+    people: Array<{
+      name: string;
+      title: string | null;
+      hours_per_week: number | null;
+      pay_from_organization: number | null;
+      pay_from_related: number | null;    // Form 990 only; null on 990-EZ and 990-PF
+      other_compensation: number | null;
+    }>;
+  } | null;
   filing_count: number;           // Total filings_with_data count (for context)
   filing_count_pdf_only: number;  // Total filings_without_data count; no financial snapshot inferred
-  data_source: string;            // Top-level response.data_source (full ProPublica + IRS attribution text); NOT organization.data_source (which is the IRS BMF version string like "current_2026_04_15")
+  data_source: string;            // Top-level response.data_source attribution (plus IRS Form 990 e-file XML credit when newest_efile is populated); distinct from organization.data_source (surfaced in bmf_data_source)
   propublica_url: string;         // Constructed link: https://projects.propublica.org/nonprofits/organizations/{ein}
 }
 ```
@@ -343,15 +371,15 @@ z.object({
     investment_income: number | null;         // invstmntinc (990), othrinvstinc (990-EZ), intrstrvnue + dividndsamt (990-PF, both required)
     tax_exempt_bond_investment_income: number | null; // 990 txexmptbndsproceeds, VIII 4
     royalties: number | null;                // 990 royaltsinc, VIII 5
-    net_rental_income: number | null;        // 990 netrntlinc, VIII 6d
-    net_gain_from_asset_sales: number | null; // 990 netgnls VIII 7d, EZ gnsaleofastothr I 5c
+    net_rental_income: number | null;        // 990 netrntlinc VIII 6d; unextracted on 990-PF (Part I 5b; distinct from gross grsrents); inapplicable to 990-EZ
+    net_gain_from_asset_sales: number | null; // 990 netgnls VIII 7d, EZ gnsaleofastothr I 5c, PF totexcapgn/totexcapls I 6a col (a)
     gaming_gross: number | null;             // grsincgaming, 990 VIII 9a or EZ I 6a
     gaming_direct_expenses: number | null;   // 990 lessdirgaming, VIII 9b
     gaming_net: number | null;               // 990 netincgaming, VIII 9c
-    net_inventory_sales: number | null;      // 990 netincsales VIII 10c, EZ grsprft I 7c
+    net_inventory_sales: number | null;      // 990 netincsales VIII 10c, EZ grsprft I 7c, PF grsprofitbus I 10c col (a)
     membership_dues: number | null;          // EZ duesassesmnts, I 3
-    other_revenue: number | null;            // 990 miscrevtot11e VIII 11e, EZ othrevnue I 8
-    other_salaries_and_wages: number | null;  // 990 othrsalwages, IX 7A
+    other_revenue: number | null;            // 990 miscrevtot11e VIII 11e, EZ othrevnue I 8, PF otherincamt I 11 col (a)
+    other_salaries_and_wages: number | null;  // 990 othrsalwages IX 7A; unextracted on 990-PF (Part I 14); inapplicable to 990-EZ
     payroll_taxes: number | null;             // 990 payrolltx, IX 10A
     professional_fundraising_fees: number | null; // 990 profndraising, IX 11eA
     fundraising_events_gross: number | null;  // 990 grsincfndrsng VIII 8a; EZ grsrevnuefndrsng I 6b
@@ -436,7 +464,7 @@ errors: [
 
 **Program expense ratio:**
 
-`program_expense_ratio` stays null on every filing. Read Part IX of the relevant Form 990 for the functional allocation. Each filing keeps its own PDF link. The organization-level viewer identifies its own reporting period.
+`program_expense_ratio` stays null on every historical filing extract. For the newest Form 990 e-file, call `nonprofit_get_organization` with `include_return_detail: true` (after verifying its period); for earlier years, read Part IX of that period's Form 990 PDF. Each filing keeps its own PDF link. The organization-level viewer identifies its own reporting period.
 
 **Executive compensation field mapping:**
 - `formtype: 0` (990): `compnsatncurrofcr` — total compensation of current officers, directors, trustees, and key employees
@@ -449,13 +477,28 @@ Both `field_name` and a plain-English `note` are included in the output so downs
 
 ---
 
+### `nonprofit_get_grants`
+
+**Purpose:** List itemized grants from an organization's newest IRS Form 990 (Schedule I Part II `RecipientTable`, domestic organizations) or Form 990-PF (Part XIV `GrantOrContributionPdDurYrGrp`, grants paid during the year) e-filed XML return, sorted by total grant amount descending with optional case-insensitive `recipient`/`purpose` substring filters and pagination.
+
+**Upstream calls:** `GET /organizations/{ein}.json` (ProPublica, for `latest_object_id`) + HTTP byte-range reads against IRS Form 990 XML archives via shared `irs-efile-service` (`BoundedCache` keyed by `object_id`, so follow-up pages and calls after `nonprofit_get_organization({ include_return_detail: true })` incur zero IRS HTTP requests).
+
+**Input schema:** `ein: einInput`, optional `recipient` / `purpose` strings (blank/whitespace treated as omitted), `limit` integer `>= 1` default `50` (values above `200` clamp to `200` with a notice; no `.max()`), `offset` integer `>= 0` default `0`.
+
+**Privacy & scope:** Street addresses and postal codes are never extracted; individual Form 990-PF rows (`RecipientPersonNm` without `RecipientBusinessName`) also leave `city`, `state`, and `country` null. Excludes Form 990 Schedule F foreign recipient tables (surfaced as `foreign_grants_reported`), Form 990 Part IX line 2 domestic individual grants (surfaced as `domestic_individual_grants_reported`), Form 990-PF future-approved grants (`GrantOrContriApprvForFutGrp`), earlier return years, and reverse donor lookups.
+
+**Annotations:** `readOnlyHint: true, idempotentHint: true`
+
+---
+
 ## Domain Mapping
 
 | Noun | Operations | Endpoint |
 |:-----|:-----------|:---------|
 | Organization | search by keyword/filters | `GET /search.json` |
-| Organization | get profile by EIN | `GET /organizations/{ein}.json` |
+| Organization | get profile by EIN (+ optional newest e-file detail) | `GET /organizations/{ein}.json` (+ IRS byte-range XML) |
 | Filing | list all filings for org | `GET /organizations/{ein}.json` (nested) |
+| Grant | list itemized grants from newest e-file | `GET /organizations/{ein}.json` + IRS byte-range XML |
 
 The API has only two endpoints. `nonprofit_get_organization` and `nonprofit_get_filings` both call the same endpoint; the service layer makes one HTTP request and splits the response. The tool distinction is about what the agent is trying to do: profile lookup vs. filing history.
 
@@ -472,10 +515,10 @@ The upstream `ntee[id]` accepts numbered groups. A full code such as `K31` selec
 **3. Program expense ratio: not derivable, so not derived**
 `program_expense_ratio` is `null` on every filing. `totfuncexpns` is Form 990 Part IX column (A); the program-service total is column (B), line 25 — a separately allocated column ProPublica does not return. Part IX allocates *every* expense line (occupancy, professional fees, travel, IT, insurance, depreciation, …) across program, management, and fundraising, so subtracting officer compensation, other wages, and professional fundraising fees from the column (A) total cannot reconstruct it. A live pull of the fullest filing shape the API returns (67 fields) has all three subtrahends populated and still carries no program-service figure, so the gap is structural rather than a sparse-input problem — and on a 990-EZ, which has no Part IX allocation at all, the three fields are absent entirely and the residual reported a 100% program ratio.
 
-The field and its nested shape are retained (nullable) so a future source that reports the real allocation can populate them without a schema change. The independently sourced figures — total expenses, revenue breakdown, executive compensation, PDF link — are unaffected. Deriving the real ratio requires parsing IRS 990 XML/PDF filings, which is out of scope.
+The field and its nested shape are retained (nullable) so a future multi-year source that reports the real allocation can populate them without a schema change. The independently sourced figures — total expenses, revenue breakdown, executive compensation, PDF link — are unaffected. For the newest Form 990 e-file only, `nonprofit_get_organization({ include_return_detail: true })` parses Part IX from the IRS e-file XML via `irs-efile-service` and populates `newest_efile.functional_expenses` and `newest_efile.program_expense_ratio`; historical multi-year XML/PDF parsing in `nonprofit_get_filings` remains out of scope.
 
 **4. Form type differences handled explicitly**
-990 (`formtype: 0`), 990-EZ (`formtype: 1`), and 990-PF (`formtype: 2`) have different field sets, selected independently for each filing. Net assets use `totnetassetend` / `totnetassetsend` / `tfundnworth`; contributions use `totcntrbgfts` / `totcntrbs` / `grscontrgifts`; program revenue uses `totprgmrevnue` / `prgmservrev` / null. Investment income uses `invstmntinc` / `othrinvstinc` / the sum of `intrstrvnue` and `dividndsamt`. The PF sum is Part I column (a) lines 3–4, savings interest plus dividends and securities interest, excluding capital gains, rents, and net investment income; both operands must exist. PF grants paid and required distributable amount remain distinct, with no compliance inference. Executive compensation uses `compnsatncurrofcr` for 990 and `compofficers` for 990-PF; 990-EZ has no extracted compensation source. Missing amounts stay null; reported zero and negative net income remain intact.
+990 (`formtype: 0`), 990-EZ (`formtype: 1`), and 990-PF (`formtype: 2`) have different field sets, selected independently for each filing. Net assets use `totnetassetend` / `totnetassetsend` / `tfundnworth`; contributions use `totcntrbgfts` / `totcntrbs` / `grscontrgifts`; program revenue uses `totprgmrevnue` / `prgmservrev` / null. Investment income uses `invstmntinc` / `othrinvstinc` / the sum of `intrstrvnue` and `dividndsamt`. The PF sum is Part I column (a) lines 3–4, savings interest plus dividends and securities interest, excluding capital gains, rents, and net investment income; both operands must exist. On 990-PF, `net_gain_from_asset_sales` maps from mutually exclusive signed `totexcapgn` / `totexcapls` (Part I 6a col (a)), `net_inventory_sales` from `grsprofitbus` (Part I 10c col (a)), and `other_revenue` from `otherincamt` (Part I 11 col (a)), while `net_rental_income` (Part I 5b; distinct from gross `grsrents`) and `other_salaries_and_wages` (Part I 14) stay null and render `"Not extracted"`. PF grants paid and required distributable amount remain distinct, with no compliance inference. Executive compensation uses `compnsatncurrofcr` for 990 and `compofficers` for 990-PF; 990-EZ has no extracted compensation source. Missing amounts stay null; reported zero and negative net income remain intact.
 
 **5. EIN not-found detection requires three checks**
 Live probing reveals three distinct patterns — all must be treated as `not_found`:
@@ -534,6 +577,9 @@ The labels stay distinct per condition, because the nulls mean different things 
 | `Not derivable from this data source` | A figure no field in the response can produce (the program-expense ratio, Decision 3) |
 | `Not provided` | A ProPublica record field the API left empty (`updated`) |
 | `Not yet available for this period` | A `pdf_url` the IRS has not published yet (Decision 6) |
+| `Not available` | A value or link unavailable because ProPublica or IRS e-file XML did not provide it (e.g., `latest_object_id`, `latest_full_text_url`, or unavailable e-file fields) |
+| `Not disclosed` | Location fields intentionally omitted on Form 990-PF individual grant rows |
+| `Unknown` | A state that cannot be determined from the upstream marker (e.g., `in_current_bmf` / `bmf_date` for non-BMF backfills such as `xml_backfill`, or `prior_years_undistributed_income` when the upstream flag is absent or unrecognized) |
 
 `Not on record` and `Not reported` are the pair most easily conflated, so the boundary is the source: anything read from the Business Master File that the IRS never recorded is `Not on record`, and `Not reported` is reserved for a figure an organization left blank on a *filing*, where the enclosing section header already names which filing. Naming an org's own omission on a due-diligence surface is a claim about the org, so it is not applied to values the IRS simply never captured.
 
@@ -543,10 +589,9 @@ The form type picks the label where it decides the meaning: null `program_servic
 
 ## Known Limitations
 
-- **Data lag:** 990 filings are annual and IRS processing adds further delay. The most recent `tax_prd_yr` is typically 1–2 years behind the current year. The tools surface `tax_prd_yr` prominently; agents must not present these figures as current.
-- **No individual officer compensation detail:** Full-990 and PF extracts expose aggregate compensation, not named-officer pay. Read the source filing's officer section and applicable schedules; for 990-EZ, Part IV is also required for compensation absent from the extract.
-- **Incomplete filing coverage:** Form 990-N e-Postcards are outside this filing history. Other filing exemptions and coverage gaps can also leave an organization with no returns here. BMF codes contextualize the result but do not establish the cause; an unknown EIN remains `not_found`.
-- **No program expense ratio:** ProPublica’s extract omits Form 990 Part IX column (B). Read the filing for the relevant period to recover the allocation. Use its PDF or the organization’s rendered e-file after verifying its period.
-- **No bulk search or EIN lookup list:** The API has no batch endpoint. Multiple EIN lookups require separate requests.
+- **Data lag:** 990 filings are annual and IRS processing adds further delay. The most recent `tax_prd_yr` is typically 1–2 years behind the current year. The tools surface `tax_prd_yr` or `tax_period_end` prominently; agents must not present these figures as current.
+- **Historical e-file detail stays with the source return:** Opt-in `nonprofit_get_organization({ include_return_detail: true })` and `nonprofit_get_grants` read the **newest** IRS e-file XML (`latest_object_id`) for Form 990 functional expenses (`program_expense_ratio`), named officer pay (990/990-EZ/990-PF), and itemized grants (990 Schedule I / 990-PF Part XIV). Earlier return years in `nonprofit_get_filings` still rely on ProPublica's extracts (where `program_expense_ratio` stays null, officer pay is aggregate or omitted on 990-EZ, and grants are not itemized) and period-specific PDFs.
+- **Incomplete filing coverage:** Form 990-N e-Postcards are outside this filing history. Other filing exemptions and coverage gaps can also leave an organization with no returns here. BMF codes and `in_current_bmf` contextualize the result without establishing current exemption or the cause of an absent return; an unknown EIN remains `not_found`.
+- **No reverse donor lookup or bulk EIN list:** `nonprofit_get_grants` lists grants *made by* an organization on its newest return ("who funds this organization?" requires indexing all filings). Neither upstream exposes a batch EIN endpoint.
 - **Search results beyond 10,000 are unreachable:** ProPublica refuses any page whose result offset reaches 10,000, so pages above 399 cannot be fetched at all (see Decision 7). `nonprofit_search_organizations` reports this as `pagination_ceiling` and directs the caller to narrow the query; there is no workaround that walks past the ceiling.
 - **NTEE filter is coarse:** Digit strings `1`–`10`, major letters and full codes select major groups. To isolate an exact code such as `E210`, compare `ntee_code` on each returned organization.

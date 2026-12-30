@@ -1,6 +1,6 @@
 # Checking current exemption and donation eligibility
 
-An EIN can resolve even when [ProPublica](https://projects.propublica.org/nonprofits/api/) has no returns for that organization. In `nonprofit_get_filings`, check `total_filings_with_data` and `total_filings_pdf_only` before treating an empty year range as a gap in coverage. If both counts are zero, the reason is unknown. The filing requirement in `nonprofit_get_organization` gives historical context.
+An EIN can resolve even when [ProPublica](https://projects.propublica.org/nonprofits/api/) has no returns for that organization or after the organization has left the IRS Business Master File (BMF). In `nonprofit_get_organization`, check `in_current_bmf` and `bmf_date`: a `pre_*` source tag (`in_current_bmf: false`) means the organization left the BMF before `bmf_date` and its exemption/deductibility codes are last known values (though leaving the BMF does not prove revocation), while non-BMF backfills (`xml_backfill`) leave `in_current_bmf` null. In `nonprofit_get_filings`, check `total_filings_with_data` and `total_filings_pdf_only` before treating an empty year range as a gap in coverage. If both counts are zero, the reason is unknown. The filing requirement in `nonprofit_get_organization` gives historical context.
 
 ## Check the IRS record
 

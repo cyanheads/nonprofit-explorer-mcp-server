@@ -3,7 +3,7 @@
   "name": "nonprofit-explorer-mcp-server",
   "version": "0.4.1",
   "license": "Apache-2.0",
-  "description": "Search and explore 1.8M+ US nonprofits, fetch Form 990 financials, and access IRS filing history via MCP. STDIO or Streamable HTTP.",
+  "description": "Search 1.8M+ US nonprofits, fetch Form 990 financials, officer pay, and itemized grants via MCP. STDIO or Streamable HTTP.",
   "author": { "name": "cyanheads" },
   "server": {
     "type": "node",

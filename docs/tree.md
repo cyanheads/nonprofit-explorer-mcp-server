@@ -1,6 +1,6 @@
 # nonprofit-explorer-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 00:15:04
+Generated on: 2026-12-30 07:27:36
 
 ```text
 nonprofit-explorer-mcp-server/
@@ -36,7 +36,11 @@ nonprofit-explorer-mcp-server/
 ├── framework-skills/
 │   ├── add-app-tool/
 │   │   └── SKILL.md
+│   ├── add-export/
+│   │   └── SKILL.md
 │   ├── add-prompt/
+│   │   └── SKILL.md
+│   ├── add-provider/
 │   │   └── SKILL.md
 │   ├── add-resource/
 │   │   └── SKILL.md
@@ -120,8 +124,9 @@ nonprofit-explorer-mcp-server/
 │   │   ├── references/
 │   │   │   └── outline-on-overflow.md
 │   │   └── SKILL.md
-│   └── tool-defs-analysis/
-│       └── SKILL.md
+│   ├── tool-defs-analysis/
+│   │   └── SKILL.md
+│   └── README.md
 ├── scripts/
 │   ├── build-changelog.ts
 │   ├── build.ts
@@ -137,7 +142,6 @@ nonprofit-explorer-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -152,11 +156,19 @@ nonprofit-explorer-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── nonprofit-get-filings.tool.ts
+│   │       │   ├── nonprofit-get-grants.tool.ts
 │   │       │   ├── nonprofit-get-organization.tool.ts
 │   │       │   └── nonprofit-search-organizations.tool.ts
 │   │       └── ein-input.ts
 │   ├── services/
+│   │   ├── irs-efile/
+│   │   │   ├── deflate64.ts
+│   │   │   ├── irs-efile-service.ts
+│   │   │   ├── types.ts
+│   │   │   ├── xml-parser.ts
+│   │   │   └── zip-range-reader.ts
 │   │   └── nonprofit-explorer/
+│   │       ├── bmf-currency.ts
 │   │       ├── filing-history.ts
 │   │       ├── filing-requirements.ts
 │   │       ├── map-filing.ts
@@ -169,11 +181,18 @@ nonprofit-explorer-mcp-server/
 │   ├── scripts/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
+│   │   ├── irs-efile/
+│   │   │   ├── deflate64.test.ts
+│   │   │   ├── irs-efile-service.test.ts
+│   │   │   ├── xml-parser.test.ts
+│   │   │   └── zip-range-reader.test.ts
 │   │   └── nonprofit-explorer/
+│   │       ├── bmf-currency.test.ts
 │   │       ├── filing-requirements.test.ts
 │   │       └── nonprofit-explorer-service.test.ts
 │   └── tools/
 │       ├── nonprofit-get-filings.tool.test.ts
+│       ├── nonprofit-get-grants.tool.test.ts
 │       ├── nonprofit-get-organization.tool.test.ts
 │       ├── nonprofit-search-organizations.tool.test.ts
 │       ├── tool-descriptions.test.ts

@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/nonprofit-explorer-mcp-server</h1>
-  <p><b>Search and explore 1.8M+ US nonprofits, fetch Form 990 financials, and access IRS filing history via MCP. STDIO or Streamable HTTP.</b>
-  <div>3 Tools</div>
+  <p><b>Search 1.8M+ US nonprofits, fetch Form 990 financials, officer pay, and itemized grants via MCP. STDIO or Streamable HTTP.</b>
+  <div>4 Tools</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/nonprofit-explorer-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/nonprofit-explorer-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/nonprofit-explorer-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/nonprofit-explorer-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/nonprofit-explorer-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/nonprofit-explorer-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,15 +29,16 @@
 
 ## Overview
 
-IRS Form 990 data for 1.8M+ tax-exempt organizations, via the ProPublica Nonprofit Explorer API. Search by name, fetch an org's financial snapshot, and pull its full filing history.
+IRS Form 990 data for 1.8M+ tax-exempt organizations via the ProPublica Nonprofit Explorer API and direct IRS Form 990 XML e-file returns. Search by name, inspect BMF currency and newest e-file officer pay / functional expenses, pull multi-year filing history, and list itemized grants.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
 | `nonprofit_search_organizations` | Search 1.8M+ IRS-recognized tax-exempt organizations by name, keyword, city, or phrase with optional state, NTEE sector, and 501(c) filters |
-| `nonprofit_get_organization` | Full profile by EIN: legal identity, IRS classification, filing requirements, newest-return metadata, and latest extracted financial snapshot |
+| `nonprofit_get_organization` | Full profile by EIN: legal identity, IRS classification and BMF currency, filing requirements, newest-return metadata, latest extracted snapshot, and optional newest e-file functional expenses and named officer pay |
 | `nonprofit_get_filings` | Form 990 history by EIN, optionally filtered by fiscal year: financials, fundraising figures, executive compensation, and source PDF links |
+| `nonprofit_get_grants` | Itemized grants from the newest IRS Form 990 (Schedule I Part II) or 990-PF (Part XIV) e-file XML return, sorted by amount with recipient/purpose filters and pagination |
 
 ## Capability reference
 
@@ -49,15 +50,16 @@ IRS Form 990 data for 1.8M+ tax-exempt organizations, via the ProPublica Nonprof
 - Paginated at 25 per page (`page`, zero-indexed); `num_pages`, `per_page`, and `page_offset` track position
 - API caps total results at 10,000 — `total_results === 10000` means the actual count may be higher, and a page whose offset reaches that ceiling is refused (`pagination_ceiling`)
 - Zero matches and a page past the last one both succeed with an empty `organizations` array and a `notice` explaining which case it is
-- Returns EINs — pass to `nonprofit_get_organization` or `nonprofit_get_filings` for details
+- Returns EINs — pass to `nonprofit_get_organization`, `nonprofit_get_filings`, or `nonprofit_get_grants` for details
 
 ---
 
 ### `nonprofit_get_organization` <sub>tool</sub>
 
-- Both EIN lookups accept an integer (`530196605`) or a nine-digit string (`"530196605"`, `"53-0196605"` or `"53 0196605"`). Strings can have surrounding whitespace and one hyphen or whitespace character after the first two digits. Use `nonprofit_search_organizations` first if you only have a name.
+- All three EIN lookups (`nonprofit_get_organization`, `nonprofit_get_filings`, and `nonprofit_get_grants`) accept an integer (`530196605`) or a nine-digit string (`"530196605"`, `"53-0196605"` or `"53 0196605"`). Strings can have surrounding whitespace and one hyphen or whitespace character after the first two digits. Use `nonprofit_search_organizations` first if you only have a name.
 - Returns legal identity, address, NTEE code, 501(c) type, and IRS ruling date
-- IRS Business Master File standing: deductibility (including the deductible-by-treaty case), exemption status, and public-charity vs. private-foundation classification — each decoded from its IRS code with the raw code retained
+- IRS Business Master File standing: deductibility (including the deductible-by-treaty case), exemption status, and public-charity vs. private-foundation classification — each decoded from its IRS code with the raw code retained — plus BMF currency (`bmf_data_source`, `bmf_date`, `in_current_bmf`). When `in_current_bmf` is `false` (`pre_*`), both surfaces warn that the organization left the BMF before `bmf_date` and its codes are last known values to verify against IRS records (leaving the BMF does not prove revocation); non-BMF backfills (`xml_backfill`) leave `bmf_date` and `in_current_bmf` null
+- Opt-in `include_return_detail: true` (default `false`) fetches the single newest IRS Form 990 / 990-EZ / 990-PF XML e-file for `latest_object_id` over HTTP byte ranges (cached in-process by `object_id`) and returns `newest_efile`: Form 990 `functional_expenses` and `program_expense_ratio` (null on 990-EZ and 990-PF), and named officer/director/trustee compensation (`people`, with `pay_from_related` null on 990-EZ and 990-PF and officer addresses omitted). Default calls make zero IRS XML requests and omit `newest_efile`; if the e-file is missing or unreadable, `newest_efile` is `null` with a notice while keeping the profile
 - `latest_filing` is the latest extracted financial snapshot: revenue, expenses, assets, liabilities, net assets, and source PDF link. `latest_return` separately identifies the newest return across extracted and PDF-only histories; a newer return need not have extracted figures
 - `latest_object_id` and `latest_full_text_url` identify the newest rendered e-file when available. Read the reporting period in the viewer before using it for a historical question.
 - BMF amounts use `bmf_tax_period`. `income_amount` is the IRS computed gross-receipts measure. The BMF period and ruling date identify months, with day `01` as a placeholder.
@@ -70,16 +72,26 @@ IRS Form 990 data for 1.8M+ tax-exempt organizations, via the ProPublica Nonprof
 ### `nonprofit_get_filings` <sub>tool</sub>
 
 - Extracted filings appear newest first by full tax period. Each row includes revenue, expenses, assets, liabilities, net assets, a form-specific revenue breakdown and the source PDF link when available.
-- Form 990 and 990-EZ report net asset-sale gains or losses, gross gaming receipts, net inventory sales and other revenue alongside contributions, program services and investment income. Form 990 separates income from investing tax-exempt bond proceeds, royalties, net rent, gaming expenses and gaming net. Form 990-EZ separately reports dues and assessments. Missing amounts stay null.
+- Form 990, 990-EZ, and 990-PF report net asset-sale gains or losses (`netgnls` / `gnsaleofastothr` / `totexcapgn` & `totexcapls`), net inventory sales (`netincsales` / `grsprft` / `grsprofitbus`), and other revenue (`miscrevtot11e` / `othrevnue` / `otherincamt`) alongside contributions and investment income. Form 990 and 990-EZ report program service revenue and gross gaming receipts; Form 990 separates tax-exempt bond investment income, royalties, net rent, gaming expenses and gaming net; Form 990-EZ separately reports dues and assessments. On 990-PF, `net_rental_income` (Part I 5b, distinct from gross rents) and `other_salaries_and_wages` (Part I 14) remain unextracted (`null`) rather than inapplicable. Missing amounts stay null.
 - Optional inclusive `from_year` and `to_year` take four-digit fiscal years. Omit either end for an open interval. `years_with_data` and `years_pdf_only` give the earliest and latest known years across each complete collection, even when the selected window is empty. Counts also cover the full history.
 - Financial fields follow each return's form type. For 990-PF, investment income is savings interest plus dividends and securities interest (Part I column (a), lines 3–4); both components must be extracted. It excludes capital gains, rents, and net investment income
 - 990-PF filings distinguish `grants_paid` per books, cash-basis `charitable_disbursements`, `minimum_investment_return` and the required `distributable_amount`. The current year’s `undistributed_income` is a dollar amount. `prior_years_undistributed_income` is a yes/no flag that stays null if unknown. The extract also includes `fair_market_value_assets` and `net_investment_income`. These figures alone cannot establish payout compliance.
-- `program_expense_ratio` is always `null`. For the functional expense allocation, read Part IX of the Form 990 for the period in question.
+- `program_expense_ratio` is always `null` on historical ProPublica extracts. For the newest Form 990 e-file, call `nonprofit_get_organization` with `include_return_detail: true`; for earlier years, read Part IX of that period's Form 990.
 - Form 990 includes other salaries and wages, payroll taxes, professional fundraising fees, and fundraising event gross, direct expenses, and net income. For 990-EZ, event gross is separate from combined gaming/fundraising expenses and net income; the combined figures cannot establish event-only results
 - Executive compensation includes the source field for 990 and 990-PF. The 990-EZ extract has no compensation source: amount and field name are null, with guidance to Part IV of the PDF
 - `filings_pdf_only` retains fiscal years and tax periods for returns without extracted data, including returns newer than the financial snapshots
 - An EIN that resolves to a real org with no 990 on record returns an empty `filings` array plus a `notice`, not an error
 - Data lags 1–2 years — always cite `tax_prd_yr` (fiscal year) when presenting figures
+
+---
+
+### `nonprofit_get_grants` <sub>tool</sub>
+
+- Lists itemized grants from an organization's newest e-filed IRS Form 990 (Schedule I Part II `RecipientTable`, domestic organizations) or Form 990-PF (Part XIV `GrantOrContributionPdDurYrGrp`, grants paid during the year), sharing the in-process IRS e-file cache with `nonprofit_get_organization({ include_return_detail: true })`
+- Sorts grants deterministically by total grant amount descending (XML order tie-breaker) with optional case-insensitive `recipient` and `purpose` substring filters (blank/whitespace treated as omitted) and `offset` / `limit` pagination (`limit` defaults to 50; values above 200 clamp to 200 with a notice)
+- Returns `itemized_amount` beside `reported_amount` (Form 990 Part IX line 1; Form 990-PF Part XIV line 3a) plus Form 990 `domestic_individual_grants_reported` (Part IX line 2) and `foreign_grants_reported` (Part IX line 3 / Schedule F), with notices when itemized and reported totals differ or excluded Part IX totals are nonzero
+- Omits street addresses and postal codes on all rows, and omits `city`, `state`, and `country` on individual Form 990-PF rows; excludes 990-PF future-approved grants, Form 990 Schedule F foreign tables, earlier years, and reverse donor lookups
+- Form 990-EZ returns and organizations with no newest e-file succeed with `grants: []` and an explanatory notice; unknown EINs fail with `not_found`, and transient ProPublica or IRS archive errors fail with retryable `upstream_error` or `timeout`
 
 ## Features
 
@@ -184,7 +196,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - No API key required — ProPublica Nonprofit Explorer is a keyless public API.
 
 ### Installation
@@ -282,9 +294,10 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 
 | Directory | Purpose |
 |:----------|:--------|
-| `src/index.ts` | `createApp()` entry point — registers tools and inits the service. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Three tools for search and financial data. |
-| `src/services/nonprofit-explorer` | ProPublica Nonprofit Explorer API client and domain types. |
+| `src/index.ts` | `createApp()` entry point — registers tools and inits the ProPublica and IRS e-file services. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Four tools for search, profiles/e-file detail, filing history, and grants. |
+| `src/services/nonprofit-explorer` | ProPublica Nonprofit Explorer API client, BMF currency/requirement decoders, and filing mappers. |
+| `src/services/irs-efile` | IRS Form 990 XML byte-range ZIP reader, Deflate64 decoder, linear-time XML parser, and `BoundedCache` service. |
 | `skills/` | Published agent guidance for diligence and financial interpretation. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 
