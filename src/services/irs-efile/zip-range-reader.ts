@@ -37,6 +37,9 @@ const LOCAL_HEADER_SLACK_BYTES = 256;
 /** Additional byte headroom above `maxOutputBytes` permitted for compressed member payloads (1 MiB). */
 const COMPRESSED_SIZE_HEADROOM_BYTES = 1_048_576;
 
+/** Bound the range download independently of the decompressed XML allowance. */
+const MAX_COMPRESSED_BYTES = 33 * 1024 * 1024;
+
 /** Upper bound on candidate archives probed for one lookup so a miss never scans the full catalog. */
 const MAX_CANDIDATE_ARCHIVES = 12;
 
@@ -344,7 +347,7 @@ export async function fetchByteRange(
   rangeHeader: string,
   fetchCtx: RangeFetchContext,
   expectedEtag?: string | null,
-  maxBytes: number = MAX_UNCOMPRESSED_XML_BYTES + COMPRESSED_SIZE_HEADROOM_BYTES,
+  maxBytes: number = MAX_COMPRESSED_BYTES,
 ): Promise<ByteRangeResponse> {
   fetchCtx.loadSignal.throwIfAborted();
   if (fetchCtx.combinedSignal.aborted) {
@@ -947,6 +950,24 @@ export async function findMemberInCentralDirectory(
   return { entry: null, updatedMeta: currentMeta };
 }
 
+/** Check the directory entry before reserving memory or requesting the payload. */
+export function memberSizeRefusal(
+  entry: ZipCentralDirEntry,
+  maxOutputBytes: number = MAX_UNCOMPRESSED_XML_BYTES,
+): string | null {
+  const maxCompressedBytes = Math.min(
+    MAX_COMPRESSED_BYTES,
+    maxOutputBytes + COMPRESSED_SIZE_HEADROOM_BYTES,
+  );
+  if (entry.compressedSize > maxCompressedBytes) {
+    return `IRS XML member compressed size (${entry.compressedSize} bytes) exceeds limit of ${maxCompressedBytes} bytes.`;
+  }
+  if (entry.uncompressedSize > maxOutputBytes) {
+    return `IRS XML member uncompressed size (${entry.uncompressedSize} bytes) exceeds limit of ${maxOutputBytes} bytes.`;
+  }
+  return null;
+}
+
 /**
  * Fetch, verify, and decompress a single XML member from an IRS archive.
  * Reads the Local File Header plus compressed payload in one HTTP 206 Range request using
@@ -959,18 +980,9 @@ export async function fetchAndDecompressMember(
   fetchCtx: RangeFetchContext,
   maxOutputBytes: number = MAX_UNCOMPRESSED_XML_BYTES,
 ): Promise<Uint8Array> {
-  const maxCompressedBytes = maxOutputBytes + COMPRESSED_SIZE_HEADROOM_BYTES;
-  if (entry.compressedSize > maxCompressedBytes) {
-    throw serviceUnavailable(
-      `IRS XML member compressed size (${entry.compressedSize} bytes) exceeds limit of ${maxCompressedBytes} bytes.`,
-      { reason: 'upstream_error', retryable: true },
-    );
-  }
-  if (entry.uncompressedSize > maxOutputBytes) {
-    throw serviceUnavailable(
-      `IRS XML member uncompressed size (${entry.uncompressedSize} bytes) exceeds limit of ${maxOutputBytes} bytes.`,
-      { reason: 'upstream_error', retryable: true },
-    );
+  const refusal = memberSizeRefusal(entry, maxOutputBytes);
+  if (refusal) {
+    throw serviceUnavailable(refusal, { reason: 'efile_too_large', retryable: false });
   }
 
   const initialEnd = Math.min(

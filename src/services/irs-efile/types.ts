@@ -3,8 +3,8 @@
  * @module services/irs-efile/types
  */
 
-/** Maximum uncompressed XML size accepted from an IRS archive member (32 MiB). */
-export const MAX_UNCOMPRESSED_XML_BYTES = 32 * 1024 * 1024;
+/** Allows large itemized 990-PF schedules without raising the compressed range limit. */
+export const MAX_UNCOMPRESSED_XML_BYTES = 300 * 1024 * 1024;
 
 /** Normalized IRS Form 990-series type, or an unknown `ReturnTypeCd` value verbatim. */
 export type EfileFormType = '990' | '990-EZ' | '990-PF' | (string & {});
@@ -17,36 +17,60 @@ export interface EfileFunctionalExpenses {
   readonly total: number | null;
 }
 
-/** Officer, director, trustee, or key employee compensation row from the e-file XML. */
+/** Part VII A checkbox names and their display values, in return order. */
+export const COMPENSATION_ROLES = {
+  IndividualTrusteeOrDirectorInd: 'Individual trustee or director',
+  InstitutionalTrusteeInd: 'Institutional trustee',
+  OfficerInd: 'Officer',
+  KeyEmployeeInd: 'Key employee',
+  HighestCompensatedEmployeeInd: 'Highest compensated employee',
+  FormerOfcrDirectorTrusteeInd: 'Former',
+} as const;
+
+/** Compensation as reported for a person or institutional trustee, without addresses. */
 export interface EfilePerson {
   readonly hours_per_week: number | null;
+  readonly hours_per_week_related: number | null;
   readonly name: string;
   readonly other_compensation: number | null;
   readonly pay_from_organization: number | null;
   readonly pay_from_related: number | null;
+  readonly roles: readonly (typeof COMPENSATION_ROLES)[keyof typeof COMPENSATION_ROLES][] | null;
   readonly title: string | null;
 }
 
-/**
- * Grant row from Form 990 Schedule I (`RecipientTable`) or Form 990-PF
- * (`GrantOrContributionPdDurYrGrp`). Street addresses and postal codes are never extracted,
- * and individual 990-PF rows omit city, state, and country as well.
- */
+/** Reporting table for each grant or grouped assistance row. */
+export const GRANT_SOURCES = {
+  RecipientTable: 'Form 990 Schedule I Part II',
+  GrantsOtherAsstToIndivInUSGrp: 'Form 990 Schedule I Part III',
+  GrantsToOrgOutsideUSGrp: 'Form 990 Schedule F Part II',
+  ForeignIndividualsGrantsGrp: 'Form 990 Schedule F Part III',
+  GrantOrContributionPdDurYrGrp: 'Form 990-PF grants paid',
+} as const;
+
+/** No street addresses or postal codes are extracted. */
 export interface EfileGrant {
   readonly amount: number | null;
   readonly city: string | null;
   readonly country: string | null;
   readonly noncash_amount: number | null;
+  readonly noncash_description: string | null;
+  readonly noncash_valuation: string | null;
   readonly purpose: string | null;
   readonly recipient: string;
+  readonly recipient_count: number | null;
   readonly recipient_ein: string | null;
+  readonly region: string | null;
+  readonly source: (typeof GRANT_SOURCES)[keyof typeof GRANT_SOURCES];
   readonly state: string | null;
 }
 
-/** Summary grant totals extracted from Form 990 Part IX / Schedule I or Form 990-PF Part XIV. */
+/** Unfiltered totals. A schedule with an unpriced row has no known sum. */
 export interface EfileGrantTotals {
   readonly domestic_individual_grants_reported: number | null;
+  readonly domestic_individual_itemized: number | null;
   readonly foreign_grants_reported: number | null;
+  readonly foreign_itemized: number | null;
   readonly itemized_amount: number | null;
   readonly reported_amount: number | null;
 }
@@ -69,6 +93,7 @@ export interface ParsedEfileReturn {
 /** Discriminated lookup result returned by `IrsEfileService.getEfileReturn()`. */
 export type EfileLookupResult =
   | { readonly filing: ParsedEfileReturn; readonly status: 'found' }
+  | { readonly detail: string; readonly status: 'too_large' }
   | { readonly detail: string; readonly status: 'not_found' };
 
 /** A single `.zip` archive discovered on the IRS Form 990 series downloads page. */

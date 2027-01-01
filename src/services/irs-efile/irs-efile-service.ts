@@ -7,6 +7,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { BoundedCache } from '@cyanheads/mcp-ts-core/utils';
+import { MemberLoadBudget } from './member-load-budget.js';
 import {
   type EfileLookupResult,
   type IrsArchiveCatalog,
@@ -22,6 +23,7 @@ import {
   findMemberInCentralDirectory,
   IRS_DOWNLOADS_PAGE_URL,
   isValidObjectId,
+  memberSizeRefusal,
   type ParsedArchiveTail,
   parseIrsDownloadsHtml,
   type RangeFetchContext,
@@ -31,8 +33,8 @@ import {
 
 const CATALOG_CACHE_MAX_BYTES = 1 * 1024 * 1024;
 const ARCHIVE_META_CACHE_MAX_BYTES = 4 * 1024 * 1024;
-const PARSED_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-const PARSED_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
+const PARSED_CACHE_MAX_BYTES = 320 * 1024 * 1024;
+const PARSED_CACHE_MAX_ENTRY_BYTES = 192 * 1024 * 1024;
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -46,8 +48,6 @@ const CATALOG_LOAD_DEADLINE_MS = 15_000;
 
 const CATALOG_CACHE_KEY = 'irs-downloads-catalog';
 
-const utf8Decoder = new TextDecoder('utf-8');
-
 /** Deep-freeze a lookup result before storing it in the shared parsed cache. */
 function freezeLookupResult(result: EfileLookupResult): EfileLookupResult {
   if (result.status === 'found') {
@@ -56,7 +56,10 @@ function freezeLookupResult(result: EfileLookupResult): EfileLookupResult {
       Object.freeze(filing.functional_expenses);
     }
     Object.freeze(filing.grant_totals);
-    for (const person of filing.people) Object.freeze(person);
+    for (const person of filing.people) {
+      if (person.roles) Object.freeze(person.roles);
+      Object.freeze(person);
+    }
     Object.freeze(filing.people);
     for (const grant of filing.grants) Object.freeze(grant);
     Object.freeze(filing.grants);
@@ -115,6 +118,7 @@ function createDeadlineSignal(parentSignal: AbortSignal, deadlineMs: number): De
  * over HTTP byte ranges with three fixed-name `BoundedCache` tiers.
  */
 export class IrsEfileService {
+  readonly #memberLoads = new MemberLoadBudget(MAX_UNCOMPRESSED_XML_BYTES);
   readonly #catalogCache: BoundedCache<IrsArchiveCatalog>;
   readonly #archiveMetaCache: BoundedCache<ZipArchiveMeta>;
   readonly #parsedCache: BoundedCache<EfileLookupResult>;
@@ -317,12 +321,8 @@ export class IrsEfileService {
           });
         }
 
-        const xmlBytes = await this.#tryExtractFromArchive(archive, objectId, fetchCtx, ctx);
-        if (xmlBytes !== null) {
-          const xmlText = utf8Decoder.decode(xmlBytes);
-          const filing = parseEfileXml(xmlText, objectId);
-          return freezeLookupResult({ filing, status: 'found' });
-        }
+        const result = await this.#tryExtractFromArchive(archive, objectId, fetchCtx, ctx);
+        if (result) return result;
       }
 
       const checkedYears = [...new Set(candidates.map((c) => c.year))]
@@ -417,7 +417,7 @@ export class IrsEfileService {
     objectId: string,
     fetchCtx: RangeFetchContext,
     ctx: Context,
-  ): Promise<Uint8Array | null> {
+  ): Promise<EfileLookupResult | null> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         ctx.log.debug('Checking IRS Form 990 archive', {
@@ -447,7 +447,18 @@ export class IrsEfileService {
 
         if (!entry) return null;
 
-        return await fetchAndDecompressMember(meta, entry, fetchCtx, MAX_UNCOMPRESSED_XML_BYTES);
+        const detail = memberSizeRefusal(entry);
+        if (detail) return freezeLookupResult({ status: 'too_large', detail });
+
+        const bytes = Math.max(entry.compressedSize, entry.uncompressedSize);
+        const release = await this.#memberLoads.reserve(bytes, fetchCtx.combinedSignal);
+        try {
+          const xml = await fetchAndDecompressMember(meta, entry, fetchCtx);
+          const filing = parseEfileXml(xml, objectId);
+          return freezeLookupResult({ filing, status: 'found' });
+        } finally {
+          release();
+        }
       } catch (err) {
         if (err instanceof ArchiveEtagMismatchError) {
           this.#archiveMetaCache.delete(archive.url);

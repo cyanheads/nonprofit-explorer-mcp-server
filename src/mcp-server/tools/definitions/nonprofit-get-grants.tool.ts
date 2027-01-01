@@ -1,5 +1,5 @@
 /**
- * @fileoverview Itemized grants from an organization's newest IRS Form 990 or 990-PF e-filed return.
+ * @fileoverview Grants and assistance from the newest Form 990, 990-PF or 990-EZ e-file.
  * @module mcp-server/tools/definitions/nonprofit-get-grants.tool
  */
 
@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { einInput } from '@/mcp-server/tools/ein-input.js';
 import { getIrsEfileService } from '@/services/irs-efile/irs-efile-service.js';
+import { type EfileGrant, GRANT_SOURCES } from '@/services/irs-efile/types.js';
 import {
   formatEin,
   getNonprofitExplorerService,
@@ -15,7 +16,7 @@ import {
 } from '@/services/nonprofit-explorer/nonprofit-explorer-service.js';
 
 const DEFAULT_GRANTS_LIMIT = 50;
-const MAX_GRANTS_LIMIT = 200;
+const MAX_GRANTS_LIMIT = 3000;
 const DEFAULT_DATA_SOURCE = 'ProPublica Nonprofit Explorer, IRS Form 990 data.';
 const IRS_EFILE_CREDIT = 'IRS Form 990 XML e-file returns.';
 
@@ -25,8 +26,6 @@ const USD = (n: number) => `$${n.toLocaleString()}`;
 const NOT_REPORTED = 'Not reported';
 /** A location field absent from the e-file record. */
 const NOT_ON_RECORD = 'Not on record';
-/** Location intentionally omitted on Form 990-PF individual grant rows. */
-const NOT_DISCLOSED = 'Not disclosed';
 /** A value unavailable because no e-file XML return was read. */
 const NOT_AVAILABLE = 'Not available';
 
@@ -45,7 +44,7 @@ function buildDataSource(rawDataSource: string | undefined, efileRead: boolean):
 export const nonprofitGetGrants = tool('nonprofit_get_grants', {
   title: 'Get Nonprofit Grants',
   description:
-    'List itemized grants from an organization’s newest IRS Form 990 (Schedule I Part II domestic organizations) or Form 990-PF (Part XIV grants paid during the year) e-filed XML return by EIN, sorted by total grant amount descending with optional case-insensitive recipient and purpose substring filters and offset pagination. Excludes Form 990 Schedule F foreign recipient tables, Form 990-PF future-approved grants, earlier return years, and reverse donor lookups. Form 990-EZ returns and organizations without a newest e-file succeed with an empty grants list and an explanatory notice. Data from ProPublica Nonprofit Explorer and IRS Form 990 XML e-file returns.',
+    'List grants and grouped assistance from an organization’s newest IRS e-file by EIN with recipient and purpose filters and offset pagination. Sorts Form 990 Schedules I and F Parts II and III by combined cash and non-cash value, and Form 990-PF grants paid during the year by reported amount. Form 990-EZ reports a total only. Missing e-files return an empty list with a notice. Excludes future approvals, earlier years and reverse donor lookups. Data from ProPublica Nonprofit Explorer and IRS Form 990 XML e-file returns.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
@@ -54,13 +53,13 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
       .string()
       .optional()
       .describe(
-        'Optional case-insensitive substring filter on grant recipient name. Blank or whitespace-only values are treated as omitted.',
+        'Case-insensitive substring of an actual recipient name. Excludes grouped or unnamed rows when set. Blank values are ignored.',
       ),
     purpose: z
       .string()
       .optional()
       .describe(
-        'Optional case-insensitive substring filter on grant purpose text. Blank or whitespace-only values are treated as omitted.',
+        'Case-insensitive substring of the grant purpose or assistance type. Blank values are ignored.',
       ),
     limit: z
       .number()
@@ -68,7 +67,7 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
       .min(1)
       .default(DEFAULT_GRANTS_LIMIT)
       .describe(
-        'Maximum grants to return per page. Default 50; values above 200 are clamped to 200 with a notice.',
+        `Maximum grants to return per page. Default ${DEFAULT_GRANTS_LIMIT}. Values above ${MAX_GRANTS_LIMIT} are clamped to ${MAX_GRANTS_LIMIT} with a notice.`,
       ),
     offset: z
       .number()
@@ -112,13 +111,13 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
       .number()
       .nullable()
       .describe(
-        'Sum in USD of cash and non-cash amounts across all unfiltered itemized grant rows. Zero for Form 990 or 990-PF with zero rows; null for Form 990-EZ, unknown form types, or missing e-file.',
+        'Unfiltered USD sum for Schedule I Part II only on Form 990, or all paid grants on Form 990-PF. Zero when there are no such rows. Null if a row has no amount, the return is unavailable or the form has no supported table.',
       ),
     reported_amount: z
       .number()
       .nullable()
       .describe(
-        'Aggregate grant total in USD reported on the return: Form 990 Part IX line 1 (domestic organizations) or Form 990-PF Part XIV line 3a (grants paid during the year). Null on Form 990-EZ or when absent.',
+        'Reported USD total for Form 990 Part IX line 1 (domestic organizations), Form 990-PF Part XIV or former Part XV line 3a (paid grants), or Form 990-EZ Part I line 10. Null when absent.',
       ),
     domestic_individual_grants_reported: z
       .number()
@@ -149,47 +148,73 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
       .array(
         z
           .object({
-            recipient: z.string().describe('Grant recipient organization or individual name.'),
+            source: z
+              .enum(Object.values(GRANT_SOURCES))
+              .describe(
+                'Form and table reporting this row. Form 990-PF grants paid come from Part XIV or former Part XV line 3a.',
+              ),
+            recipient: z
+              .string()
+              .describe(
+                'Recipient name, empty when omitted on a named table, or an explanation for schedules that do not name recipients.',
+              ),
+            recipient_count: z
+              .number()
+              .nullable()
+              .describe(
+                'Number of recipients reported for an individual assistance group. Null when absent or inapplicable.',
+              ),
+            region: z
+              .string()
+              .nullable()
+              .describe('Schedule F region as reported. Null when absent or inapplicable.'),
             recipient_ein: z
               .string()
               .nullable()
               .describe(
-                'Recipient EIN in "XX-XXXXXXX" format on Form 990 Schedule I when reported. Null for governmental units, omitted EINs, or Form 990-PF.',
+                'Recipient EIN in "XX-XXXXXXX" format when reported on Form 990 Schedule I Part II, including government recipients. Null otherwise.',
               ),
-            city: z
-              .string()
-              .nullable()
-              .describe(
-                'Recipient city for organization rows. Null when absent or on Form 990-PF individual recipient rows.',
-              ),
+            city: z.string().nullable().describe('Recipient city. Null when absent.'),
             state: z
               .string()
               .nullable()
               .describe(
-                'Recipient US state abbreviation or foreign province/state for organization rows. Null when absent or on Form 990-PF individual recipient rows.',
+                'Recipient US state abbreviation or foreign province or state. Null when absent.',
               ),
             country: z
               .string()
               .nullable()
               .describe(
-                'Recipient country ("US" for US addresses, IRS country code for foreign addresses) for organization rows. Null when absent or on Form 990-PF individual recipient rows.',
+                'Recipient country, US for US addresses or the reported IRS country code for foreign addresses. Null when absent.',
               ),
             amount: z
               .number()
               .nullable()
               .describe(
-                'Cash grant amount in USD (Form 990 CashGrantAmt or Form 990-PF Amt). Null when absent.',
+                'Amount in USD. Form 990 reports cash (CashGrantAmt). Form 990-PF reports the grant value (Amt) without a cash/non-cash split. Null when absent.',
               ),
             noncash_amount: z
               .number()
               .nullable()
               .describe(
-                'Non-cash assistance amount in USD on Form 990 Schedule I (NonCashAssistanceAmt). Null when absent or on Form 990-PF.',
+                'Non-cash assistance amount in USD on Form 990 Schedule I or F. Null when absent or on Form 990-PF.',
+              ),
+            noncash_description: z
+              .string()
+              .nullable()
+              .describe('Description of non-cash assistance. Null when absent or inapplicable.'),
+            noncash_valuation: z
+              .string()
+              .nullable()
+              .describe(
+                'Method used to value non-cash assistance. Null when absent or inapplicable.',
               ),
             purpose: z
               .string()
               .nullable()
-              .describe('Grant purpose text from the e-file return. Null when omitted.'),
+              .describe(
+                'Reported grant purpose or type of individual assistance. Null when omitted.',
+              ),
           })
           .describe('One itemized grant row from the newest IRS e-file return.'),
       )
@@ -207,7 +232,7 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
       .string()
       .optional()
       .describe(
-        'Composed caveat covering limit clamping, Form 990-EZ or missing e-file returns, itemized-versus-reported amount differences, Form 990 Part IX domestic-individual or foreign totals outside Schedule I Part II, or empty filter/offset pages.',
+        'Notice for limit clamping, unavailable schedules, incomplete amounts, differences from reported totals or empty pages.',
       ),
   },
 
@@ -241,6 +266,13 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
       when: 'The EIN does not correspond to a known organization in the Nonprofit Explorer database',
       recovery:
         'Search by name with nonprofit_search_organizations and check the legal name and location before using the returned EIN.',
+    },
+    {
+      reason: 'efile_too_large',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The IRS return exceeds the compressed or uncompressed size limit',
+      retryable: false,
+      recovery: 'Open the linked filing on ProPublica.',
     },
     {
       reason: 'upstream_error',
@@ -291,6 +323,13 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
         ? null
         : await getIrsEfileService().getEfileReturn(latestObjectId, ctx);
 
+    if (efileResult?.status === 'too_large') {
+      throw ctx.fail(
+        'efile_too_large',
+        `${efileResult.detail} View the filing on ProPublica at ${propublicaUrl}/${latestObjectId}/full`,
+      );
+    }
+
     if (efileResult === null || efileResult.status === 'not_found') {
       notices.push(
         efileResult === null
@@ -336,7 +375,9 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
         : filing.grants.filter((grant) => {
             if (
               recipientLower !== undefined &&
-              !grant.recipient.toLowerCase().includes(recipientLower)
+              ((grant.source !== GRANT_SOURCES.RecipientTable &&
+                grant.source !== GRANT_SOURCES.GrantOrContributionPdDurYrGrp) ||
+                !grant.recipient.toLowerCase().includes(recipientLower))
             ) {
               return false;
             }
@@ -355,63 +396,69 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
 
     if (filing.form_type === '990-EZ') {
       notices.push(
-        'The newest e-filed return is Form 990-EZ, which does not include an itemized grant schedule.',
+        'Form 990-EZ has no itemized grant schedule. Filers may list recipients on Schedule O.',
       );
-    } else if (itemizedAmount === null) {
+    } else if (filing.form_type !== '990' && filing.form_type !== '990-PF') {
       notices.push(
         filing.form_type
-          ? `The newest e-filed return is Form ${filing.form_type}, which does not include Form 990 Schedule I or Form 990-PF Part XIV itemized grants.`
+          ? `The newest e-filed return is Form ${filing.form_type}, which has no supported grant schedule.`
           : 'The newest e-filed return has no recognized Form 990 or Form 990-PF grant schedule.',
       );
     } else {
-      const hasNonZeroDomIndiv = domIndivReported != null && domIndivReported !== 0;
-      const hasNonZeroForeign = foreignReported != null && foreignReported !== 0;
-      const hasExcluded990Totals = hasNonZeroDomIndiv || hasNonZeroForeign;
-
-      if (reportedAmount != null && itemizedAmount !== reportedAmount) {
-        if (filing.form_type === '990') {
-          notices.push(
-            `Itemized Schedule I Part II grants total ${USD(itemizedAmount)} vs. ${USD(reportedAmount)} reported on Form 990 Part IX line 1 (Schedule I Part II only itemizes domestic organization grants over $5,000, and filers occasionally report rounding or scope differences).`,
-          );
-        } else if (filing.form_type === '990-PF') {
-          notices.push(
-            `Itemized Part XIV grants total ${USD(itemizedAmount)} vs. ${USD(reportedAmount)} reported on Form 990-PF Part XIV line 3a (foundations occasionally attach separate schedules or summarize entries on the return).`,
-          );
+      const compare = (
+        table: string,
+        sum: number | null,
+        reported: number | null,
+        line: string,
+        ...sources: EfileGrant['source'][]
+      ) => {
+        if (sum === null) {
+          notices.push(`Incomplete total for ${table}. At least one row has no reported amount.`);
+          return;
+        }
+        if (reported === null || sum === reported) return;
+        // A zero sum can mean no itemization or an explicit zero on a reported row.
+        if (sum === 0 && !filing.grants.some((grant) => sources.includes(grant.source))) {
+          notices.push(`No rows in ${table} despite ${USD(reported)} reported on ${line}.`);
         } else {
-          notices.push(
-            `Itemized grants total ${USD(itemizedAmount)} vs. ${USD(reportedAmount)} reported on the return.`,
-          );
+          notices.push(`${table} rows total ${USD(sum)} vs. ${USD(reported)} reported on ${line}.`);
         }
-      }
-
-      if (hasExcluded990Totals) {
-        const excludedParts: string[] = [];
-        if (hasNonZeroDomIndiv) {
-          excludedParts.push(
-            `${USD(domIndivReported)} in grants to domestic individuals (Part IX line 2)`,
-          );
-        }
-        if (hasNonZeroForeign) {
-          excludedParts.push(
-            `${USD(foreignReported)} in foreign grants (Part IX line 3 / Schedule F)`,
-          );
-        }
-        if (totalGrants === 0 && reportedAmount == null) {
-          notices.push(
-            `The newest Form 990 lists no itemized domestic organization grants in Schedule I Part II, while Part IX reports ${excludedParts.join(' and ')}, which are outside Schedule I Part II and not itemized here.`,
-          );
-        } else {
-          notices.push(
-            `Form 990 Part IX also reports ${excludedParts.join(' and ')}, which are outside Schedule I Part II and not itemized here.`,
-          );
-        }
-      } else if (totalGrants === 0 && (reportedAmount == null || reportedAmount === 0)) {
-        notices.push(
-          `The newest ${filing.form_type ? `Form ${filing.form_type}` : 'e-filed'} return lists no itemized grants.`,
+      };
+      if (filing.form_type === '990') {
+        compare(
+          'Schedule I Part II',
+          itemizedAmount,
+          reportedAmount,
+          'Form 990 Part IX line 1',
+          GRANT_SOURCES.RecipientTable,
+        );
+        compare(
+          'Schedule I Part III',
+          filing.grant_totals.domestic_individual_itemized,
+          domIndivReported,
+          'Form 990 Part IX line 2',
+          GRANT_SOURCES.GrantsOtherAsstToIndivInUSGrp,
+        );
+        compare(
+          'Schedule F Parts II and III',
+          filing.grant_totals.foreign_itemized,
+          foreignReported,
+          'Form 990 Part IX line 3',
+          GRANT_SOURCES.GrantsToOrgOutsideUSGrp,
+          GRANT_SOURCES.ForeignIndividualsGrantsGrp,
+        );
+      } else {
+        compare(
+          'Form 990-PF grants paid',
+          itemizedAmount,
+          reportedAmount,
+          'Form 990-PF Part XIV or former Part XV line 3a',
+          GRANT_SOURCES.GrantOrContributionPdDurYrGrp,
         );
       }
-
-      if (totalGrants > 0) {
+      if (totalGrants === 0) {
+        notices.push(`The newest Form ${filing.form_type} return lists no itemized grants.`);
+      } else {
         if (matched === 0) {
           const activeFilters: string[] = [];
           if (recipientFilter !== undefined) activeFilters.push(`recipient="${recipientFilter}"`);
@@ -471,8 +518,10 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
     const reportedLabel = is990
       ? 'Reported Domestic Org Grants (Part IX line 1)'
       : is990Pf
-        ? 'Reported Grants Paid (Part XIV line 3a)'
-        : 'Reported Grants Total';
+        ? 'Reported Grants Paid (Part XIV or former Part XV line 3a)'
+        : result.form_type === '990-EZ'
+          ? 'Reported Grants Paid (990-EZ Part I line 10)'
+          : 'Reported Grants Total';
 
     lines.push(`# ${escapeMarkdownInline(result.name)} — Grants`);
     lines.push(`**EIN:** ${escapeMarkdownInline(result.strein)} (${result.ein})`);
@@ -486,8 +535,15 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
 
     lines.push('');
     lines.push('## Grant Totals');
-    lines.push(`**Itemized Grants Total:** ${money(result.itemized_amount, totalsAbsent)}`);
-    lines.push(`**${reportedLabel}:** ${money(result.reported_amount, totalsAbsent)}`);
+    const itemizedLabel = is990
+      ? 'Itemized Domestic Org Grants (Schedule I Part II)'
+      : 'Itemized Grants Total';
+    lines.push(
+      `**${itemizedLabel}:** ${money(result.itemized_amount, is990 || is990Pf ? 'Incomplete' : totalsAbsent)}`,
+    );
+    lines.push(
+      `**${reportedLabel}:** ${money(result.reported_amount, result.form_type === '990-EZ' ? NOT_REPORTED : totalsAbsent)}`,
+    );
     lines.push(
       `**Domestic Individual Grants Reported (990 Part IX line 2):** ${money(result.domestic_individual_grants_reported, only990Absent)}`,
     );
@@ -504,12 +560,9 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
         `## Itemized Grants (${result.grants.length.toLocaleString()} shown of ${result.matched.toLocaleString()} matched)`,
       );
       for (const g of result.grants) {
-        const locationAbsent =
-          is990Pf && g.city == null && g.state == null && g.country == null
-            ? NOT_DISCLOSED
-            : NOT_ON_RECORD;
         lines.push('');
         lines.push(`### ${escapeMarkdownInline(g.recipient || NOT_REPORTED)}`);
+        lines.push(`**Source:** ${g.source}`);
         lines.push(
           `**${is990Pf ? 'Amount' : 'Cash Amount'}:** ${money(g.amount, NOT_REPORTED)} | **Non-Cash Amount:** ${money(g.noncash_amount, only990Absent)}`,
         );
@@ -517,7 +570,13 @@ export const nonprofitGetGrants = tool('nonprofit_get_grants', {
           `**Recipient EIN:** ${g.recipient_ein != null ? escapeMarkdownInline(g.recipient_ein) : only990Absent}`,
         );
         lines.push(
-          `**City:** ${escapeMarkdownInline(g.city ?? locationAbsent)} | **State:** ${escapeMarkdownInline(g.state ?? locationAbsent)} | **Country:** ${escapeMarkdownInline(g.country ?? locationAbsent)}`,
+          `**City:** ${escapeMarkdownInline(g.city ?? NOT_ON_RECORD)} | **State:** ${escapeMarkdownInline(g.state ?? NOT_ON_RECORD)} | **Country:** ${escapeMarkdownInline(g.country ?? NOT_ON_RECORD)}`,
+        );
+        lines.push(
+          `**Region:** ${escapeMarkdownInline(g.region ?? NOT_ON_RECORD)} | **Recipient count:** ${g.recipient_count ?? NOT_REPORTED}`,
+        );
+        lines.push(
+          `**Non-cash description:** ${escapeMarkdownInline(g.noncash_description ?? only990Absent)} | **Valuation method:** ${escapeMarkdownInline(g.noncash_valuation ?? only990Absent)}`,
         );
         lines.push(`**Purpose:** ${escapeMarkdownInline(g.purpose ?? NOT_REPORTED)}`);
       }

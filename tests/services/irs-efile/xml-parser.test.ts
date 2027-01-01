@@ -29,6 +29,74 @@ describe('decodeXmlEntities', () => {
 });
 
 describe('parseEfileXml — Form 990', () => {
+  it('reads only the member byte range and retains UTF-8 text across entities and CDATA', () => {
+    const xml = `<Return><IRS990><Form990PartVIISectionAGrp>
+      <PersonNm>Zoë &amp; São <![CDATA[東京]]></PersonNm>
+      <OfficerInd>X</OfficerInd>
+    </Form990PartVIISectionAGrp></IRS990></Return>`;
+    const bytes = new TextEncoder().encode(xml.repeat(3));
+    const size = bytes.length / 3;
+    const data = parseEfileXml(bytes.subarray(size, 2 * size), '202611269349301391');
+    bytes.fill(0);
+    expect(data.people).toMatchObject([{ name: 'Zoë & São 東京', roles: ['Officer'] }]);
+  });
+
+  it('keeps noncash-only grants, explicit zero and missing cash distinct', () => {
+    const xml = `<Return><IRS990></IRS990><IRS990ScheduleI>
+      <RecipientTable><CashGrantAmt>0</CashGrantAmt></RecipientTable>
+      <RecipientTable><NonCashAssistanceAmt>32</NonCashAssistanceAmt></RecipientTable>
+    </IRS990ScheduleI></Return>`;
+    const parsed = parseEfileXml(xml, '202611269349301391');
+    expect(parsed.grants).toMatchObject([
+      { amount: null, noncash_amount: 32 },
+      { amount: 0, noncash_amount: null },
+    ]);
+    expect(parsed.grant_totals.itemized_amount).toBe(32);
+  });
+
+  it('keeps compensation separate from contractor and address data', () => {
+    const xml = `<Return><IRS990PF>
+      <OfficerDirTrstKeyEmplGrp>
+        <PersonNm>Trustee</PersonNm><CompensationAmt>0</CompensationAmt>
+        <ForeignAddress><PersonNm>Decoy</PersonNm><CountryCd>CA</CountryCd></ForeignAddress>
+      </OfficerDirTrstKeyEmplGrp>
+      <CompensationOfHghstPdCntrctGrp><PersonNm>Contractor</PersonNm></CompensationOfHghstPdCntrctGrp>
+    </IRS990PF></Return>`;
+    expect(parseEfileXml(xml, '202613179349103631').people).toMatchObject([
+      { name: 'Trustee', pay_from_organization: 0, pay_from_related: null },
+    ]);
+  });
+
+  it('uses checked positions only and scopes related hours to their Part VII row', () => {
+    const xml = `<Return><IRS990>
+      <Form990PartVIISectionAGrp>
+        <TitleTxt>Director of Nursing</TitleTxt>
+        <HighestCompensatedEmployeeInd>X</HighestCompensatedEmployeeInd>
+        <OfficerInd>0</OfficerInd><AverageHoursPerWeekRltdOrgRt>0</AverageHoursPerWeekRltdOrgRt>
+      </Form990PartVIISectionAGrp>
+      <Form990PartVIISectionAGrp>
+        <IndividualTrusteeOrDirectorInd>X</IndividualTrusteeOrDirectorInd><OfficerInd>X</OfficerInd>
+        <AverageHoursPerWeekRt>0.3</AverageHoursPerWeekRt><AverageHoursPerWeekRltdOrgRt>59.8</AverageHoursPerWeekRltdOrgRt>
+      </Form990PartVIISectionAGrp>
+      <Form990PartVIISectionAGrp><PersonNm>Trust</PersonNm><InstitutionalTrusteeInd>X</InstitutionalTrusteeInd></Form990PartVIISectionAGrp>
+      <Form990PartVIISectionAGrp><KeyEmployeeInd>X</KeyEmployeeInd></Form990PartVIISectionAGrp>
+      <Form990PartVIISectionAGrp><FormerOfcrDirectorTrusteeInd>X</FormerOfcrDirectorTrusteeInd></Form990PartVIISectionAGrp>
+      <Form990PartVIISectionAGrp><TitleTxt>Officer</TitleTxt><OfficerInd/><USAddress><OfficerInd>X</OfficerInd></USAddress></Form990PartVIISectionAGrp>
+    </IRS990></Return>`;
+    expect(parseEfileXml(xml, '202611269349301391').people).toMatchObject([
+      { roles: ['Highest compensated employee'], hours_per_week_related: 0 },
+      {
+        roles: ['Individual trustee or director', 'Officer'],
+        hours_per_week: 0.3,
+        hours_per_week_related: 59.8,
+      },
+      { roles: ['Institutional trustee'], hours_per_week_related: null },
+      { roles: ['Key employee'] },
+      { roles: ['Former'] },
+      { roles: null },
+    ]);
+  });
+
   it('parses header, functional expenses, ratio, people (person + business name), and Schedule I grants', () => {
     const xml = `\uFEFF<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE Return [<!ENTITY evil "EXPANDED">]>
@@ -138,6 +206,8 @@ describe('parseEfileXml — Form 990', () => {
     expect(result.people).toEqual([
       {
         hours_per_week: 40,
+        hours_per_week_related: null,
+        roles: null,
         name: 'MARYANA ISKANDER',
         other_compensation: 22437,
         pay_from_organization: 530923,
@@ -146,6 +216,8 @@ describe('parseEfileXml — Form 990', () => {
       },
       {
         hours_per_week: null,
+        hours_per_week_related: null,
+        roles: null,
         name: 'NORTHERN TRUST INSTITUTIONAL TRUSTEE',
         other_compensation: null,
         pay_from_organization: 15000,
@@ -156,6 +228,8 @@ describe('parseEfileXml — Form 990', () => {
 
     expect(result.grant_totals).toEqual({
       domestic_individual_grants_reported: 136379,
+      domestic_individual_itemized: 0,
+      foreign_itemized: 0,
       foreign_grants_reported: 24368329,
       itemized_amount: 800000,
       reported_amount: 4516868,
@@ -165,6 +239,11 @@ describe('parseEfileXml — Form 990', () => {
     expect(result.grants).toEqual([
       {
         amount: 500000,
+        source: 'Form 990 Schedule I Part II',
+        region: null,
+        recipient_count: null,
+        noncash_description: null,
+        noncash_valuation: null,
         city: 'NEW YORK',
         country: 'US',
         noncash_amount: null,
@@ -175,6 +254,11 @@ describe('parseEfileXml — Form 990', () => {
       },
       {
         amount: 100000,
+        source: 'Form 990 Schedule I Part II',
+        region: null,
+        recipient_count: null,
+        noncash_description: null,
+        noncash_valuation: null,
         city: 'BOSTON',
         country: 'US',
         noncash_amount: 50000,
@@ -185,6 +269,11 @@ describe('parseEfileXml — Form 990', () => {
       },
       {
         amount: 150000,
+        source: 'Form 990 Schedule I Part II',
+        region: null,
+        recipient_count: null,
+        noncash_description: null,
+        noncash_valuation: null,
         city: 'SAN JUAN',
         country: 'RQ',
         noncash_amount: null,
@@ -230,6 +319,8 @@ describe('parseEfileXml — Form 990', () => {
     expect(parsed.grants).toEqual([]);
     expect(parsed.grant_totals).toEqual({
       domestic_individual_grants_reported: 236024647,
+      domestic_individual_itemized: 0,
+      foreign_itemized: 0,
       foreign_grants_reported: 27456568,
       itemized_amount: 0,
       reported_amount: null,
@@ -270,6 +361,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     expect(parsed.grant_totals).toEqual({
       domestic_individual_grants_reported: null,
       foreign_grants_reported: null,
+      foreign_itemized: null,
+      domestic_individual_itemized: null,
       itemized_amount: null,
       reported_amount: null,
     });
@@ -277,6 +370,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     expect(parsed.people).toEqual([
       {
         hours_per_week: 12.5,
+        hours_per_week_related: null,
+        roles: null,
         name: 'ALICE BOTH',
         other_compensation: 4500,
         pay_from_organization: 40000,
@@ -285,6 +380,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
       },
       {
         hours_per_week: null,
+        hours_per_week_related: null,
+        roles: null,
         name: 'BOB BENEFIT ONLY',
         other_compensation: 500,
         pay_from_organization: null,
@@ -293,6 +390,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
       },
       {
         hours_per_week: null,
+        hours_per_week_related: null,
+        roles: null,
         name: 'CAROL NONE',
         other_compensation: null,
         pay_from_organization: 0,
@@ -302,7 +401,56 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     ]);
   });
 
-  it('parses Form 990-PF, strips individual grant locations & officer addresses, and excludes future-approved grants', () => {
+  it.each([0, 133275])('reads 990-EZ line 10 as %i without itemizing Schedule O', (amount) => {
+    const xml = `<Return><ReturnHeader><ReturnTypeCd>990EZ</ReturnTypeCd></ReturnHeader>
+      <IRS990EZ><GrantsAndSimilarAmountsPaidAmt>${amount}</GrantsAndSimilarAmountsPaidAmt></IRS990EZ>
+      <IRS990ScheduleO><GrantsAndSimilarAmountsPaidAmt>999</GrantsAndSimilarAmountsPaidAmt></IRS990ScheduleO></Return>`;
+    const filing = parseEfileXml(xml, '202611269349201811');
+    expect(filing.grant_totals).toMatchObject({ reported_amount: amount, itemized_amount: null });
+    expect(filing.grants).toEqual([]);
+  });
+
+  it('separates grant schedules, preserves ties and keeps partial amounts unknown', () => {
+    const xml = `<Return><IRS990/><IRS990ScheduleF>
+      <AccountActivitiesOutsideUSGrp><RegionTotalExpendituresAmt>888</RegionTotalExpendituresAmt></AccountActivitiesOutsideUSGrp>
+      <GrantsToOrgOutsideUSGrp><CashGrantAmt>20</CashGrantAmt><PurposeOfGrantTxt>Research</PurposeOfGrantTxt></GrantsToOrgOutsideUSGrp>
+      <ForeignIndividualsGrantsGrp><RegionTxt>South America</RegionTxt><RecipientCnt>25</RecipientCnt>
+        <TypeOfAssistanceTxt>Scholarship</TypeOfAssistanceTxt><NonCashAssistanceAmt>20</NonCashAssistanceAmt>
+        <DescriptionOfNonCashAsstTxt>Reduced tuition</DescriptionOfNonCashAsstTxt>
+        <ValuationMethodUsedDesc>Book value</ValuationMethodUsedDesc></ForeignIndividualsGrantsGrp>
+    </IRS990ScheduleF><IRS990ScheduleI>
+      <GrantsOtherAsstToIndivInUSGrp><GrantTypeTxt>Food</GrantTypeTxt><NonCashAssistanceDesc>Meals</NonCashAssistanceDesc></GrantsOtherAsstToIndivInUSGrp>
+      <RecipientTable><CashGrantAmt>5</CashGrantAmt></RecipientTable>
+      <RecipientTable><PurposeOfGrantTxt>Unknown amount</PurposeOfGrantTxt></RecipientTable>
+    </IRS990ScheduleI></Return>`;
+    const parsed = parseEfileXml(xml, '202611339349306831');
+    expect(parsed.grants).toMatchObject([
+      { source: 'Form 990 Schedule F Part II', amount: 20, purpose: 'Research', region: null },
+      {
+        source: 'Form 990 Schedule F Part III',
+        region: 'South America',
+        recipient_count: 25,
+        purpose: 'Scholarship',
+        noncash_description: 'Reduced tuition',
+        noncash_valuation: 'Book value',
+        amount: null,
+        noncash_amount: 20,
+      },
+      { source: 'Form 990 Schedule I Part II', amount: 5 },
+      {
+        source: 'Form 990 Schedule I Part III',
+        recipient_count: null,
+        purpose: 'Food',
+        noncash_description: 'Meals',
+        amount: null,
+        noncash_amount: null,
+      },
+      { source: 'Form 990 Schedule I Part II', purpose: 'Unknown amount' },
+    ]);
+    expect(parsed.grant_totals.itemized_amount).toBeNull();
+  });
+
+  it('parses Form 990-PF coarse grant locations, strips officer addresses, and excludes future-approved grants', () => {
     const xml = `<Return>
       <ReturnHeader><ReturnTypeCd>990PF</ReturnTypeCd><TaxPeriodEndDt>2025-12-31</TaxPeriodEndDt></ReturnHeader>
       <ReturnData>
@@ -371,6 +519,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     expect(parsed.people).toEqual([
       {
         hours_per_week: 45,
+        hours_per_week_related: null,
+        roles: null,
         name: 'ERIC DOPPSTADT',
         other_compensation: 129337,
         pay_from_organization: 4794310,
@@ -381,12 +531,19 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     expect(parsed.grant_totals).toEqual({
       domestic_individual_grants_reported: null,
       foreign_grants_reported: null,
+      foreign_itemized: null,
+      domestic_individual_itemized: null,
       itemized_amount: 329525000,
       reported_amount: 329525000,
     });
     expect(parsed.grants).toEqual([
       {
         amount: 329500000,
+        source: 'Form 990-PF grants paid',
+        region: null,
+        recipient_count: null,
+        noncash_description: null,
+        noncash_valuation: null,
         city: 'GENEVA',
         country: 'SZ',
         noncash_amount: null,
@@ -397,13 +554,18 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
       },
       {
         amount: 25000,
-        city: null,
-        country: null,
+        source: 'Form 990-PF grants paid',
+        region: null,
+        recipient_count: null,
+        noncash_description: null,
+        noncash_valuation: null,
+        city: 'SEATTLE',
+        country: 'US',
         noncash_amount: null,
         purpose: 'FELLOWSHIP',
         recipient: 'JANE INDIVIDUAL',
         recipient_ein: null,
-        state: null,
+        state: 'WA',
       },
     ]);
 
@@ -411,7 +573,7 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     expect(serialized).not.toContain('FUTURE EXCLUDED');
     expect(serialized).not.toContain('SHOULD BE IGNORED');
     expect(serialized).not.toContain('HOME LANE');
-    expect(serialized).not.toContain('SEATTLE');
+    expect(serialized).not.toContain('98101');
     expect(serialized).not.toContain('320 EAST 43RD');
     expect(serialized).not.toContain('CHEMIN DU POMMIER');
   });
@@ -446,6 +608,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
     expect(parsed.people).toEqual([
       {
         hours_per_week: null,
+        hours_per_week_related: null,
+        roles: null,
         name: 'FIRST OFFICER',
         other_compensation: null,
         pay_from_organization: null,
@@ -454,6 +618,8 @@ describe('parseEfileXml — Form 990-EZ & Form 990-PF', () => {
       },
       {
         hours_per_week: null,
+        hours_per_week_related: null,
+        roles: null,
         name: 'SECOND OFFICER',
         other_compensation: null,
         pay_from_organization: 225000,

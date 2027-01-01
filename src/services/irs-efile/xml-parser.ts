@@ -1,11 +1,13 @@
 /**
- * @fileoverview Zero-dependency, strictly linear-time O(n) scoped XML parser for IRS Form 990,
- * 990-EZ, and 990-PF e-file returns. Decodes standard XML entities without DTD expansion,
- * omits sensitive address fields by construction, sorts grants deterministically, and returns
- * a `structuredClone`d record so cached fields never retain the raw multi-MB XML buffer.
+ * @fileoverview Scoped IRS 990, 990-EZ and 990-PF parser. Read UTF-8 fields directly from the
+ * decompressed member so neither a second copy of the XML nor a clone of every row is needed.
  * @module services/irs-efile/xml-parser
  */
 
+import { Buffer } from 'node:buffer';
+
+import { CompensationRow } from './compensation-row.js';
+import { GrantRow } from './grant-row.js';
 import type {
   EfileFormType,
   EfileFunctionalExpenses,
@@ -14,6 +16,8 @@ import type {
   EfilePerson,
   ParsedEfileReturn,
 } from './types.js';
+import { GRANT_SOURCES } from './types.js';
+import { parseNumericField } from './xml-fields.js';
 
 /** Maximum character length of a valid standard XML entity or numeric character reference. */
 const MAX_ENTITY_TOKEN_LEN = 12;
@@ -154,164 +158,33 @@ function normalizeFormType(raw: string | null): EfileFormType | null {
   return trimmed;
 }
 
-/** Parse a trimmed XML numeric field strictly as a finite number, or `null` if absent/invalid. */
-function parseNumericField(raw: string | null): number | null {
-  if (raw === null) return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) ? n : null;
-}
-
-/** Format a 9-digit IRS EIN (preserving leading zeros) as `XX-XXXXXXX`, or `null` if invalid. */
-function formatRecipientEin(raw: string | null): string | null {
-  if (raw === null) return null;
-  let digits = '';
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw.charCodeAt(i);
-    if (ch >= 48 && ch <= 57) {
-      digits += raw[i] ?? '';
-    } else if (ch !== 45 && ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) {
-      return null;
-    }
-  }
-  if (digits.length !== 9) return null;
-  return `${digits.slice(0, 2)}-${digits.slice(2)}`;
-}
-
-/** Join `BusinessNameLine1Txt` and optional `BusinessNameLine2Txt` with a single space. */
-function joinBusinessName(line1: string | null, line2: string | null): string {
-  const a = line1?.trim() ?? '';
-  const b = line2?.trim() ?? '';
-  if (a.length > 0 && b.length > 0) return `${a} ${b}`;
-  return a.length > 0 ? a : b;
-}
-
 /** Strip an optional XML namespace prefix (`ns:TagName` -> `TagName`). */
 function localTagName(raw: string): string {
   const colon = raw.indexOf(':');
   return colon >= 0 ? raw.slice(colon + 1) : raw;
 }
 
-function isXmlWhitespace(code: number): boolean {
+function isXmlWhitespace(code: number | undefined): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13;
 }
 
-/** Mutable builder for an in-progress person row. */
-interface PersonBuilder {
-  bizLine1: string | null;
-  bizLine2: string | null;
-  empBenefitAmt: number | null;
-  expAccountAmt: number | null;
-  hoursPerWeek: number | null;
-  kind: '990' | '990ez-pf';
-  otherComp: number | null;
-  payFromOrg: number | null;
-  payFromRelated: number | null;
-  personNm: string | null;
-  title: string | null;
-}
-
-/** Mutable builder for an in-progress grant row. */
-interface GrantBuilder {
-  amount: number | null;
-  bizLine1: string | null;
-  bizLine2: string | null;
-  city: string | null;
-  country: string | null;
-  hasForeignAddress: boolean;
-  hasUsAddress: boolean;
-  kind: '990' | '990pf';
-  noncashAmount: number | null;
-  personNm: string | null;
-  purpose: string | null;
-  recipientEin: string | null;
-  state: string | null;
-}
-
-function createPersonBuilder(kind: '990' | '990ez-pf'): PersonBuilder {
-  return {
-    bizLine1: null,
-    bizLine2: null,
-    empBenefitAmt: null,
-    expAccountAmt: null,
-    hoursPerWeek: null,
-    kind,
-    otherComp: null,
-    payFromOrg: null,
-    payFromRelated: null,
-    personNm: null,
-    title: null,
-  };
-}
-
-function createGrantBuilder(kind: '990' | '990pf'): GrantBuilder {
-  return {
-    amount: null,
-    bizLine1: null,
-    bizLine2: null,
-    city: null,
-    country: null,
-    hasForeignAddress: false,
-    hasUsAddress: false,
-    kind,
-    noncashAmount: null,
-    personNm: null,
-    purpose: null,
-    recipientEin: null,
-    state: null,
-  };
-}
-
-function finalizePerson(b: PersonBuilder): EfilePerson {
-  const personName = b.personNm?.trim() ?? '';
-  const bizName = joinBusinessName(b.bizLine1, b.bizLine2);
-  const name = personName.length > 0 ? personName : bizName;
-  const is990 = b.kind === '990';
-  const otherComp = is990
-    ? b.otherComp
-    : b.empBenefitAmt !== null || b.expAccountAmt !== null
-      ? (b.empBenefitAmt ?? 0) + (b.expAccountAmt ?? 0)
-      : null;
-
-  return {
-    hours_per_week: b.hoursPerWeek,
-    name,
-    other_compensation: otherComp,
-    pay_from_organization: b.payFromOrg,
-    pay_from_related: is990 ? b.payFromRelated : null,
-    title: b.title,
-  };
-}
-
-function finalizeGrant(b: GrantBuilder): EfileGrant {
-  const bizName = joinBusinessName(b.bizLine1, b.bizLine2);
-  const personName = b.personNm?.trim() ?? '';
-  const recipient = bizName.length > 0 ? bizName : personName;
-  const omitLocation = b.kind === '990pf' && personName.length > 0 && bizName.length === 0;
-  const hasAddress = !omitLocation && (b.hasUsAddress || b.hasForeignAddress);
-
-  return {
-    amount: b.amount,
-    city: hasAddress ? b.city : null,
-    country: omitLocation ? null : b.hasUsAddress ? 'US' : b.hasForeignAddress ? b.country : null,
-    noncash_amount: b.kind === '990' ? b.noncashAmount : null,
-    purpose: b.purpose,
-    recipient,
-    recipient_ein: b.kind === '990' ? b.recipientEin : null,
-    state: hasAddress ? b.state : null,
-  };
+/** Missing cash or noncash alone is valid. When both are missing the sum is unknown. */
+function addGrant(total: number | null, grant: EfileGrant): number | null {
+  if (total === null || (grant.amount === null && grant.noncash_amount === null)) return null;
+  return total + (grant.amount ?? 0) + (grant.noncash_amount ?? 0);
 }
 
 /**
- * Parse the scoped Form 990 / 990-EZ / 990-PF return fields from raw IRS XML in linear O(n) time.
- *
- * Returns a `structuredClone`d result so cached strings never keep the multi-MB input XML pinned.
+ * XML delimiters are ASCII and cannot occur inside a UTF-8 continuation sequence. Decode
+ * only tag names and selected values, which gives cached strings their own backing storage.
  */
-export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn {
+export function parseEfileXml(input: Uint8Array | string, objectId: string): ParsedEfileReturn {
+  const xml =
+    typeof input === 'string'
+      ? Buffer.from(input)
+      : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
   const len = xml.length;
-  let pos = len > 0 && xml.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let pos = 0;
 
   // Scope depth counters (O(1) updates, bounded memory regardless of nesting depth).
   let returnHeaderDepth = 0;
@@ -319,6 +192,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
   let irs990EzDepth = 0;
   let irs990PfDepth = 0;
   let scheduleIDepth = 0;
+  let scheduleFDepth = 0;
 
   let feDepth = 0;
   let domOrgsDepth = 0;
@@ -329,13 +203,13 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
   let personDepth = 0;
   let personAddrDepth = 0;
   let personBizDepth = 0;
-  let currentPerson: PersonBuilder | null = null;
+  let currentPerson: CompensationRow | null = null;
 
   let grantDepth = 0;
   let grantBizDepth = 0;
   let grantUsAddrDepth = 0;
   let grantForeignAddrDepth = 0;
-  let currentGrant: GrantBuilder | null = null;
+  let currentGrant: GrantRow | null = null;
 
   // Captured leaf state: non-null only while inside a single target leaf tag.
   let activeLeafTag: string | null = null;
@@ -357,6 +231,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
   let grantsDomIndivReported: number | null = null;
   let grantsForeignReported: number | null = null;
   let pfGrantsReported: number | null = null;
+  let ezGrantsReported: number | null = null;
 
   const people: EfilePerson[] = [];
   const grants: EfileGrant[] = [];
@@ -371,24 +246,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       if (personBizDepth > 0) {
         return tag === 'BusinessNameLine1Txt' || tag === 'BusinessNameLine2Txt';
       }
-      if (currentPerson.kind === '990') {
-        return (
-          tag === 'PersonNm' ||
-          tag === 'TitleTxt' ||
-          tag === 'AverageHoursPerWeekRt' ||
-          tag === 'ReportableCompFromOrgAmt' ||
-          tag === 'ReportableCompFromRltdOrgAmt' ||
-          tag === 'OtherCompensationAmt'
-        );
-      }
-      return (
-        tag === 'PersonNm' ||
-        tag === 'TitleTxt' ||
-        tag === 'AverageHrsPerWkDevotedToPosRt' ||
-        tag === 'CompensationAmt' ||
-        tag === 'EmployeeBenefitProgramAmt' ||
-        tag === 'ExpenseAccountOtherAllwncAmt'
-      );
+      return tag !== 'BusinessNameLine1Txt' && tag !== 'BusinessNameLine2Txt';
     }
     if (grantDepth > 0 && currentGrant !== null) {
       if (grantBizDepth > 0) {
@@ -400,19 +258,24 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       if (grantForeignAddrDepth > 0) {
         return tag === 'CityNm' || tag === 'ProvinceOrStateNm' || tag === 'CountryCd';
       }
-      if (currentGrant.kind === '990') {
-        return (
-          tag === 'RecipientPersonNm' ||
-          tag === 'RecipientEIN' ||
-          tag === 'CashGrantAmt' ||
-          tag === 'NonCashAssistanceAmt' ||
-          tag === 'PurposeOfGrantTxt'
-        );
-      }
       return (
-        tag === 'RecipientPersonNm' || tag === 'Amt' || tag === 'GrantOrContributionPurposeTxt'
+        tag === 'RecipientPersonNm' ||
+        tag === 'RecipientEIN' ||
+        tag === 'Amt' ||
+        tag === 'CashGrantAmt' ||
+        tag === 'NonCashAssistanceAmt' ||
+        tag === 'NonCashAssistanceDesc' ||
+        tag === 'DescriptionOfNonCashAsstTxt' ||
+        tag === 'ValuationMethodUsedDesc' ||
+        tag === 'RegionTxt' ||
+        tag === 'RecipientCnt' ||
+        tag === 'PurposeOfGrantTxt' ||
+        tag === 'GrantOrContributionPurposeTxt' ||
+        tag === 'GrantTypeTxt' ||
+        tag === 'TypeOfAssistanceTxt'
       );
     }
+    if (irs990EzDepth > 0) return tag === 'GrantsAndSimilarAmountsPaidAmt';
     if (irs990Depth > 0) {
       if (feDepth > 0) {
         return (
@@ -447,59 +310,17 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
     }
 
     if (personDepth > 0 && currentPerson !== null && personAddrDepth === 0) {
-      if (personBizDepth > 0) {
-        if (tag === 'BusinessNameLine1Txt' && nonEmpty !== null) currentPerson.bizLine1 = nonEmpty;
-        else if (tag === 'BusinessNameLine2Txt' && nonEmpty !== null) {
-          currentPerson.bizLine2 = nonEmpty;
-        }
-        return;
-      }
-      if (tag === 'PersonNm' && nonEmpty !== null) currentPerson.personNm = nonEmpty;
-      else if (tag === 'TitleTxt' && nonEmpty !== null) currentPerson.title = nonEmpty;
-      else if (tag === 'AverageHoursPerWeekRt' || tag === 'AverageHrsPerWkDevotedToPosRt') {
-        currentPerson.hoursPerWeek = parseNumericField(nonEmpty);
-      } else if (tag === 'ReportableCompFromOrgAmt' || tag === 'CompensationAmt') {
-        currentPerson.payFromOrg = parseNumericField(nonEmpty);
-      } else if (tag === 'ReportableCompFromRltdOrgAmt') {
-        currentPerson.payFromRelated = parseNumericField(nonEmpty);
-      } else if (tag === 'OtherCompensationAmt') {
-        currentPerson.otherComp = parseNumericField(nonEmpty);
-      } else if (tag === 'EmployeeBenefitProgramAmt') {
-        currentPerson.empBenefitAmt = parseNumericField(nonEmpty);
-      } else if (tag === 'ExpenseAccountOtherAllwncAmt') {
-        currentPerson.expAccountAmt = parseNumericField(nonEmpty);
-      }
+      if (nonEmpty !== null) currentPerson.fields.set(tag, nonEmpty);
       return;
     }
 
     if (grantDepth > 0 && currentGrant !== null) {
-      if (grantBizDepth > 0) {
-        if (tag === 'BusinessNameLine1Txt' && nonEmpty !== null) currentGrant.bizLine1 = nonEmpty;
-        else if (tag === 'BusinessNameLine2Txt' && nonEmpty !== null) {
-          currentGrant.bizLine2 = nonEmpty;
-        }
-        return;
-      }
-      if (grantUsAddrDepth > 0) {
-        if (tag === 'CityNm' && nonEmpty !== null) currentGrant.city = nonEmpty;
-        else if (tag === 'StateAbbreviationCd' && nonEmpty !== null) currentGrant.state = nonEmpty;
-        return;
-      }
-      if (grantForeignAddrDepth > 0) {
-        if (tag === 'CityNm' && nonEmpty !== null) currentGrant.city = nonEmpty;
-        else if (tag === 'ProvinceOrStateNm' && nonEmpty !== null) currentGrant.state = nonEmpty;
-        else if (tag === 'CountryCd' && nonEmpty !== null) currentGrant.country = nonEmpty;
-        return;
-      }
-      if (tag === 'RecipientPersonNm' && nonEmpty !== null) currentGrant.personNm = nonEmpty;
-      else if (tag === 'RecipientEIN') currentGrant.recipientEin = formatRecipientEin(nonEmpty);
-      else if (tag === 'CashGrantAmt' || tag === 'Amt') {
-        currentGrant.amount = parseNumericField(nonEmpty);
-      } else if (tag === 'NonCashAssistanceAmt') {
-        currentGrant.noncashAmount = parseNumericField(nonEmpty);
-      } else if (tag === 'PurposeOfGrantTxt' || tag === 'GrantOrContributionPurposeTxt') {
-        if (nonEmpty !== null) currentGrant.purpose = nonEmpty;
-      }
+      if (nonEmpty !== null) currentGrant.fields.set(tag, nonEmpty);
+      return;
+    }
+
+    if (irs990EzDepth > 0 && tag === 'GrantsAndSimilarAmountsPaidAmt') {
+      ezGrantsReported = parseNumericField(nonEmpty);
       return;
     }
 
@@ -550,6 +371,10 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       if (!selfClosing) irs990PfDepth++;
       return;
     }
+    if (tag === 'IRS990ScheduleF') {
+      if (!selfClosing) scheduleFDepth++;
+      return;
+    }
     if (tag === 'IRS990ScheduleI') {
       if (!selfClosing) scheduleIDepth++;
       return;
@@ -573,59 +398,36 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
         if (!selfClosing) foreignGrantsDepth++;
         return;
       }
-      if (tag === 'Form990PartVIISectionAGrp') {
-        if (!selfClosing) {
-          personDepth = 1;
-          currentPerson = createPersonBuilder('990');
-        }
-        return;
-      }
-    } else if (personDepth > 0 && tag === 'Form990PartVIISectionAGrp' && !selfClosing) {
-      personDepth++;
-      return;
     }
 
-    if (irs990EzDepth > 0 && tag === 'OfficerDirectorTrusteeEmplGrp') {
+    if (
+      (irs990Depth > 0 && tag === 'Form990PartVIISectionAGrp') ||
+      (irs990EzDepth > 0 && tag === 'OfficerDirectorTrusteeEmplGrp') ||
+      (irs990PfDepth > 0 && tag === 'OfficerDirTrstKeyEmplGrp') ||
+      ((irs990EzDepth > 0 || irs990PfDepth > 0) && tag === 'CompensationHighestPaidEmplGrp')
+    ) {
       if (!selfClosing) {
-        if (personDepth === 0) {
-          currentPerson = createPersonBuilder('990ez-pf');
-        }
+        currentPerson ??= new CompensationRow(tag);
         personDepth++;
       }
       return;
     }
 
-    if (irs990PfDepth > 0) {
-      if (tag === 'OfficerDirTrstKeyEmplGrp') {
-        if (!selfClosing) {
-          if (personDepth === 0) {
-            currentPerson = createPersonBuilder('990ez-pf');
-          }
-          personDepth++;
-        }
-        return;
-      }
-      if (tag === 'GrantOrContriApprvForFutGrp') {
-        if (!selfClosing) futureGrantsDepth++;
-        return;
-      }
-      if (tag === 'GrantOrContributionPdDurYrGrp' && futureGrantsDepth === 0) {
-        if (!selfClosing) {
-          if (grantDepth === 0) {
-            currentGrant = createGrantBuilder('990pf');
-          }
-          grantDepth++;
-        }
-        return;
-      }
+    if (irs990PfDepth > 0 && tag === 'GrantOrContriApprvForFutGrp') {
+      if (!selfClosing) futureGrantsDepth++;
+      return;
     }
 
-    if (scheduleIDepth > 0 && tag === 'RecipientTable') {
+    if (
+      (irs990PfDepth > 0 && futureGrantsDepth === 0 && tag === 'GrantOrContributionPdDurYrGrp') ||
+      (scheduleIDepth > 0 &&
+        (tag === 'RecipientTable' || tag === 'GrantsOtherAsstToIndivInUSGrp')) ||
+      (scheduleFDepth > 0 &&
+        (tag === 'GrantsToOrgOutsideUSGrp' || tag === 'ForeignIndividualsGrantsGrp'))
+    ) {
       if (!selfClosing) {
-        if (grantDepth === 0) {
-          currentGrant = createGrantBuilder('990');
-        }
-        grantDepth++;
+        currentGrant ??= new GrantRow(tag);
+        if (currentGrant.group === tag) grantDepth++;
       }
       return;
     }
@@ -652,7 +454,6 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
         return;
       }
       if (tag === 'ForeignAddress' || tag === 'RecipientForeignAddress') {
-        currentGrant.hasForeignAddress = true;
         if (!selfClosing) grantForeignAddrDepth++;
         return;
       }
@@ -698,6 +499,10 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       irs990PfDepth--;
       return;
     }
+    if (tag === 'IRS990ScheduleF' && scheduleFDepth > 0) {
+      scheduleFDepth--;
+      return;
+    }
     if (tag === 'IRS990ScheduleI' && scheduleIDepth > 0) {
       scheduleIDepth--;
       return;
@@ -733,14 +538,10 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
         personBizDepth--;
         return;
       }
-      if (
-        tag === 'Form990PartVIISectionAGrp' ||
-        tag === 'OfficerDirectorTrusteeEmplGrp' ||
-        tag === 'OfficerDirTrstKeyEmplGrp'
-      ) {
+      if (tag === currentPerson?.group) {
         personDepth--;
-        if (personDepth === 0 && currentPerson !== null) {
-          people.push(finalizePerson(currentPerson));
+        if (personDepth === 0) {
+          people.push(currentPerson.finish());
           currentPerson = null;
           personAddrDepth = 0;
           personBizDepth = 0;
@@ -765,10 +566,10 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
         grantForeignAddrDepth--;
         return;
       }
-      if (tag === 'RecipientTable' || tag === 'GrantOrContributionPdDurYrGrp') {
+      if (tag === currentGrant?.group) {
         grantDepth--;
-        if (grantDepth === 0 && currentGrant !== null) {
-          grants.push(finalizeGrant(currentGrant));
+        if (grantDepth === 0) {
+          grants.push(currentGrant.finish());
           currentGrant = null;
           grantBizDepth = 0;
           grantUsAddrDepth = 0;
@@ -779,32 +580,32 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
   };
 
   while (pos < len) {
-    const lt = xml.indexOf('<', pos);
+    const lt = xml.indexOf(60, pos);
     if (lt === -1) break;
 
     if (lt > pos && activeLeafTag !== null) {
-      leafChunks.push(decodeXmlEntities(xml.slice(pos, lt)));
+      leafChunks.push(decodeXmlEntities(xml.toString('utf8', pos, lt)));
     }
 
     if (lt + 1 >= len) break;
 
-    const nextChar = xml.charCodeAt(lt + 1);
+    const nextChar = xml[lt + 1];
 
     // Comment <!-- ... --> or CDATA <![CDATA[ ... ]]> or Declaration <!DOCTYPE ...>
     if (nextChar === 33) {
       // '!'
-      if (xml.startsWith('<!--', lt)) {
+      if (xml[lt + 2] === 45 && xml[lt + 3] === 45) {
         const end = xml.indexOf('-->', lt + 4);
         if (end === -1) break;
         pos = end + 3;
         continue;
       }
-      if (xml.startsWith('<![CDATA[', lt)) {
+      if (xml.toString('utf8', lt, lt + 9) === '<![CDATA[') {
         const end = xml.indexOf(']]>', lt + 9);
         if (end === -1) break;
         if (activeLeafTag !== null) {
           // CDATA content is literal — never entity-decode.
-          leafChunks.push(xml.slice(lt + 9, end));
+          leafChunks.push(xml.toString('utf8', lt + 9, end));
         }
         pos = end + 3;
         continue;
@@ -814,7 +615,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       let inBracket = false;
       let quote = 0;
       while (i < len) {
-        const c = xml.charCodeAt(i);
+        const c = xml[i];
         if (quote !== 0) {
           if (c === quote) quote = 0;
         } else if (c === 34 || c === 39) {
@@ -851,7 +652,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       let i = lt + 2;
       let closed = false;
       while (i < len) {
-        const c = xml.charCodeAt(i);
+        const c = xml[i];
         if (c === 62) {
           // '>'
           closed = true;
@@ -867,7 +668,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
         pos = i;
         continue;
       }
-      const rawName = xml.slice(lt + 2, i).trim();
+      const rawName = xml.toString('utf8', lt + 2, i).trim();
       if (rawName.length > 0) {
         handleCloseTag(localTagName(rawName));
       }
@@ -878,7 +679,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
     // Opening or self-closing tag <name ...> / <name .../>
     let nameEnd = lt + 1;
     while (nameEnd < len) {
-      const c = xml.charCodeAt(nameEnd);
+      const c = xml[nameEnd];
       if (isXmlWhitespace(c) || c === 62 || c === 47 || c === 60) break;
       nameEnd++;
     }
@@ -893,7 +694,7 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
     let quote = 0;
     let closed = false;
     while (i < len) {
-      const c = xml.charCodeAt(i);
+      const c = xml[i];
       if (quote !== 0) {
         if (c === quote) quote = 0;
       } else if (c === 34 || c === 39) {
@@ -914,8 +715,8 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       continue;
     }
 
-    const selfClosing = i > nameEnd && xml.charCodeAt(i - 1) === 47; // '/'
-    const rawName = xml.slice(lt + 1, nameEnd);
+    const selfClosing = i > nameEnd && xml[i - 1] === 47; // '/'
+    const rawName = xml.toString('utf8', lt + 1, nameEnd);
     handleOpenTag(localTagName(rawName), selfClosing);
     pos = i + 1;
   }
@@ -948,39 +749,39 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
       (b.amount ?? 0) + (b.noncash_amount ?? 0) - ((a.amount ?? 0) + (a.noncash_amount ?? 0)),
   );
 
-  let grantTotals: EfileGrantTotals;
-  if (isForm990) {
-    let itemizedSum = 0;
-    for (const grant of grants) {
-      itemizedSum += (grant.amount ?? 0) + (grant.noncash_amount ?? 0);
+  let itemized: number | null = 0;
+  let foreign: number | null = 0;
+  let individuals: number | null = 0;
+  for (const grant of grants) {
+    switch (grant.source) {
+      case GRANT_SOURCES.GrantsOtherAsstToIndivInUSGrp:
+        individuals = addGrant(individuals, grant);
+        break;
+      case GRANT_SOURCES.ForeignIndividualsGrantsGrp:
+      case GRANT_SOURCES.GrantsToOrgOutsideUSGrp:
+        foreign = addGrant(foreign, grant);
+        break;
+      default:
+        itemized = addGrant(itemized, grant);
     }
-    grantTotals = {
-      domestic_individual_grants_reported: grantsDomIndivReported,
-      foreign_grants_reported: grantsForeignReported,
-      itemized_amount: itemizedSum,
-      reported_amount: grantsDomOrgsReported,
-    };
-  } else if (isForm990Pf) {
-    let itemizedSum = 0;
-    for (const grant of grants) {
-      itemizedSum += grant.amount ?? 0;
-    }
-    grantTotals = {
-      domestic_individual_grants_reported: null,
-      foreign_grants_reported: null,
-      itemized_amount: itemizedSum,
-      reported_amount: pfGrantsReported,
-    };
-  } else {
-    grantTotals = {
-      domestic_individual_grants_reported: null,
-      foreign_grants_reported: null,
-      itemized_amount: null,
-      reported_amount: null,
-    };
   }
 
-  const parsed: ParsedEfileReturn = {
+  const grantTotals: EfileGrantTotals = {
+    domestic_individual_grants_reported: isForm990 ? grantsDomIndivReported : null,
+    domestic_individual_itemized: isForm990 ? individuals : null,
+    foreign_grants_reported: isForm990 ? grantsForeignReported : null,
+    foreign_itemized: isForm990 ? foreign : null,
+    itemized_amount: isForm990 || isForm990Pf ? itemized : null,
+    reported_amount: isForm990
+      ? grantsDomOrgsReported
+      : isForm990Pf
+        ? pfGrantsReported
+        : formType === '990-EZ'
+          ? ezGrantsReported
+          : null,
+  };
+
+  return {
     form_type: formType,
     functional_expenses: functionalExpenses,
     grant_totals: grantTotals,
@@ -990,7 +791,4 @@ export function parseEfileXml(xml: string, objectId: string): ParsedEfileReturn 
     program_expense_ratio: programExpenseRatio,
     tax_period_end: taxPeriodEnd,
   };
-
-  // Detach all sliced substrings from the multi-MB input XML before caching.
-  return structuredClone(parsed);
 }

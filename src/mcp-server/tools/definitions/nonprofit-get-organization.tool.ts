@@ -8,11 +8,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { einInput } from '@/mcp-server/tools/ein-input.js';
 import { getIrsEfileService } from '@/services/irs-efile/irs-efile-service.js';
-import type {
-  EfileFunctionalExpenses,
-  EfilePerson,
-  ParsedEfileReturn,
-} from '@/services/irs-efile/types.js';
+import { COMPENSATION_ROLES } from '@/services/irs-efile/types.js';
 import {
   bmfDepartureNotice,
   parseBmfDataSource,
@@ -102,7 +98,7 @@ function decodeIrsCode(
 export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
   title: 'Get Nonprofit Organization',
   description:
-    'Retrieve the full profile for a tax-exempt organization by EIN: legal identity, IRS classification, Business Master File currency and filing requirements, latest extracted financial snapshot, newest recorded return, and newest rendered e-file link. Set include_return_detail to true to read the newest IRS Form 990-series e-file XML for Form 990 functional expenses, program_expense_ratio, and named officer, director, trustee, and key employee compensation. The recorded return and rendered e-file come from separate sources, which may cover different periods. Use nonprofit_search_organizations first to resolve a name to an EIN. Data from ProPublica Nonprofit Explorer and IRS Form 990 filings.',
+    'Retrieve the full profile for a tax-exempt organization by EIN: legal identity, IRS classification, Business Master File currency and filing requirements, latest extracted financial snapshot, newest recorded return, and newest rendered e-file link. Set include_return_detail to true to read the newest IRS Form 990-series e-file XML for Form 990 functional expenses, program_expense_ratio, and compensation including highest-paid employees, reported roles and related-organization hours. The recorded return and rendered e-file come from separate sources, which may cover different periods. Use nonprofit_search_organizations first to resolve a name to an EIN. Data from ProPublica Nonprofit Explorer and IRS Form 990 filings.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
@@ -111,7 +107,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
       .boolean()
       .default(false)
       .describe(
-        'When true, reads the newest IRS Form 990-series e-file XML for latest_object_id and populates newest_efile with Form 990 functional expenses, program_expense_ratio, and named officer, director, trustee, and key employee compensation across Form 990, 990-EZ, and 990-PF. When false (default), makes no IRS XML requests and omits newest_efile.',
+        'When true, reads the newest IRS Form 990-series e-file XML for latest_object_id and populates newest_efile with Form 990 functional expenses, program_expense_ratio, and compensation entries from Form 990, 990-EZ, and 990-PF, including the separate highest-paid employee tables on EZ and PF. When false (default), makes no IRS XML requests and omits newest_efile.',
       ),
   }),
 
@@ -368,16 +364,28 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
                 name: z
                   .string()
                   .describe(
-                    'Officer, director, trustee, or key employee name, or joined business name for an institutional trustee.',
+                    'Reported name, including both business name lines for an institutional trustee.',
                   ),
                 title: z
                   .string()
                   .nullable()
                   .describe('Reported position or title from the e-file XML. Null when absent.'),
+                roles: z
+                  .array(z.enum(COMPENSATION_ROLES).describe('Position reported on the filing.'))
+                  .nullable()
+                  .describe(
+                    'Positions checked in Form 990 Part VII A, or Highest compensated employee for a row from the separate 990-EZ or 990-PF employee table. Null when no role is established. Titles do not determine roles.',
+                  ),
                 hours_per_week: z
                   .number()
                   .nullable()
                   .describe('Average hours per week devoted to the position. Null when absent.'),
+                hours_per_week_related: z
+                  .number()
+                  .nullable()
+                  .describe(
+                    'Average weekly hours at related organizations in Form 990 Part VII A. Null if absent or on 990-EZ and 990-PF.',
+                  ),
                 pay_from_organization: z
                   .number()
                   .nullable()
@@ -394,15 +402,13 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
                   .number()
                   .nullable()
                   .describe(
-                    'Estimated other compensation in USD (Form 990 OtherCompensationAmt, or sum of reported EmployeeBenefitProgramAmt and ExpenseAccountOtherAllwncAmt on Form 990-EZ and Form 990-PF). Null when absent.',
+                    'Estimated other compensation in USD (Form 990 OtherCompensationAmt, or sum of reported employee benefits and expense allowances on Form 990-EZ and Form 990-PF). Null when absent.',
                   ),
               })
-              .describe(
-                'Named officer, director, trustee, or key employee compensation row from the e-file XML.',
-              ),
+              .describe('Compensation row from the e-file XML.'),
           )
           .describe(
-            'Named officers, directors, trustees, and key employees reported on the newest e-file return (addresses omitted).',
+            'Reported compensation for officers, directors, trustees, key employees, highest-paid employees and former personnel. Excludes contractor tables and addresses.',
           ),
       })
       .nullable()
@@ -524,15 +530,7 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
     }
 
     const includeReturnDetail = input.include_return_detail;
-    type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-    let newestEfile: {
-      object_id: ParsedEfileReturn['object_id'];
-      tax_period_end: ParsedEfileReturn['tax_period_end'];
-      form_type: ParsedEfileReturn['form_type'];
-      functional_expenses: Mutable<EfileFunctionalExpenses> | null;
-      program_expense_ratio: ParsedEfileReturn['program_expense_ratio'];
-      people: Array<Mutable<EfilePerson>>;
-    } | null = null;
+    let newestEfile = null;
 
     if (includeReturnDetail) {
       if (latestObjectId === null) {
@@ -552,9 +550,13 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
                 ? { ...filing.functional_expenses }
                 : null,
               program_expense_ratio: filing.program_expense_ratio,
-              people: filing.people.map((p) => ({ ...p })),
+              people: filing.people.map((p) => ({ ...p, roles: p.roles ? [...p.roles] : null })),
             };
             dataSource = `${baseDataSource.trimEnd()} Newest e-file detail from IRS Form 990 XML e-file data.`;
+          } else if (efileResult.status === 'too_large') {
+            notices.push(
+              `${efileResult.detail} View the filing on ProPublica at ${propublicaUrl}/${latestObjectId}/full`,
+            );
           } else {
             const detail = efileResult.detail.replace(/\.+$/, '');
             notices.push(
@@ -777,19 +779,25 @@ export const nonprofitGetOrganization = tool('nonprofit_get_organization', {
         `**Program Expense Ratio:** ${efile.program_expense_ratio !== null ? `${(efile.program_expense_ratio * 100).toFixed(1)}% (${efile.program_expense_ratio})` : formAbsentLabel}`,
       );
       lines.push('');
-      lines.push(`### Officers, Directors, Trustees, and Key Employees (${efile.people.length})`);
+      lines.push(`### Reported Compensation (${efile.people.length})`);
       if (efile.people.length === 0) {
         lines.push('*None reported on this return.*');
       } else {
+        const missingRole =
+          efile.form_type === '990-EZ' || efile.form_type === '990-PF'
+            ? `No role checkboxes on ${efile.form_type}`
+            : NOT_REPORTED;
         for (const p of efile.people) {
           const name = escapeMarkdownInline(p.name || NOT_REPORTED);
           const title = escapeMarkdownInline(p.title ?? NOT_REPORTED);
           const hours = p.hours_per_week == null ? NOT_REPORTED : `${p.hours_per_week}`;
+          const relatedHours = p.hours_per_week_related ?? formAbsentLabel;
+          const roles = p.roles?.join(', ') ?? missingRole;
           const orgPay = money(p.pay_from_organization, NOT_REPORTED);
           const relatedPay = money(p.pay_from_related, formAbsentLabel);
           const otherPay = money(p.other_compensation, NOT_REPORTED);
           lines.push(
-            `- **${name}** (${title}) — Hours/wk: ${hours} | Org pay: ${orgPay} | Related pay: ${relatedPay} | Other comp: ${otherPay}`,
+            `- **${name}** (${title}) — Roles: ${roles} | Hours/wk: ${hours} | Related hours/wk: ${relatedHours} | Org pay: ${orgPay} | Related pay: ${relatedPay} | Other comp: ${otherPay}`,
           );
         }
       }

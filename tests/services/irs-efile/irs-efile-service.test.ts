@@ -160,6 +160,71 @@ describe('init / accessor and input validation', () => {
 });
 
 describe('multi-part caching, cross-month isolation, and TTL expiry', () => {
+  it('reuses a parsed return above the former entry budget', async () => {
+    const id = '202611339349306831';
+    const xml = minimal990Xml('A'.repeat(4 * 1024 * 1024), 100, 80);
+    const zip = buildZip([{ name: `${id}_public.xml`, xml }]);
+    const url = `${ARCHIVE_BASE}/2026_TEOS_XML_05A.zip`;
+    http.route({ match: IRS_DOWNLOADS_PAGE_URL, respond: () => new Response(url) });
+    http.route({ match: url, respond: serveZipRange(zip, '"v1"') });
+    const svc = new IrsEfileService();
+    const ctx = createMockContext();
+    const first = await svc.getEfileReturn(id, ctx);
+    expect(first.status).toBe('found');
+    expect(svc.parsedCacheBytes).toBeGreaterThan(8 * 1024 * 1024);
+    const requests = http.calls.length;
+    expect(await svc.getEfileReturn(id, ctx)).toBe(first);
+    expect(http.calls).toHaveLength(requests);
+  });
+
+  it('queues overlapping large members, dropping cancelled waiters and releasing capacity after failure', async () => {
+    vi.useFakeTimers();
+    const ids = ['202611339349306831', '202611339349306832', '202611339349306833'];
+    const zip = buildZip(
+      ids.map((id) => ({ name: `${id}_public.xml`, xml: minimal990Xml('CEO', 100, 80) })),
+    );
+    // Only the declared sizes matter here. Fail the payload requests before inflation.
+    const view = new DataView(zip.buffer);
+    let cd = view.getUint32(zip.length - 6, true);
+    for (const _id of ids) {
+      view.setUint32(cd + 24, 278_755_364, true);
+      cd += 46 + view.getUint16(cd + 28, true);
+    }
+    const url = `${ARCHIVE_BASE}/2026_TEOS_XML_05A.zip`;
+    const serve = serveZipRange(zip, '"v1"');
+    const gate = Promise.withResolvers<void>();
+    let payloads = 0;
+    http.route({ match: IRS_DOWNLOADS_PAGE_URL, respond: () => new Response(url) });
+    http.route({
+      match: url,
+      respond: async (req) => {
+        if (req.headers.get('range') === 'bytes=-65536') return serve(req);
+        payloads++;
+        await gate.promise;
+        return new Response(null, { status: 503 });
+      },
+    });
+    const svc = new IrsEfileService();
+    const controller = new AbortController();
+    const pending = Promise.allSettled(
+      ids.map((id, index) =>
+        svc.getEfileReturn(id, createMockContext(index === 1 ? { signal: controller.signal } : {})),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const active = payloads;
+    controller.abort('cancelled');
+    gate.resolve();
+    const results = await pending;
+    expect(active).toBe(1);
+    expect(payloads).toBe(2);
+    expect(results).toMatchObject([
+      { status: 'rejected', reason: { data: { reason: 'upstream_error' } } },
+      { status: 'rejected', reason: 'cancelled' },
+      { status: 'rejected', reason: { data: { reason: 'upstream_error' } } },
+    ]);
+  });
+
   it('finds returns across non-alphabetical 11A–11D, caches parsed results, and never promotes cached May ahead of November', async () => {
     const html = [
       `${ARCHIVE_BASE}/2026_TEOS_XML_05A.zip`,

@@ -18,6 +18,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nonprofitGetGrants } from '@/mcp-server/tools/definitions/nonprofit-get-grants.tool.js';
+import { nonprofitGetOrganization } from '@/mcp-server/tools/definitions/nonprofit-get-organization.tool.js';
 import { crc32, ZIP_METHOD_DEFLATE } from '@/services/irs-efile/deflate64.js';
 import { initIrsEfileService } from '@/services/irs-efile/irs-efile-service.js';
 import { IRS_DOWNLOADS_PAGE_URL } from '@/services/irs-efile/zip-range-reader.js';
@@ -340,7 +341,7 @@ afterEach(() => {
 });
 
 describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching', () => {
-  it('returns sorted 990-PF grants, strips individual locations, excludes future grants, and reuses the shared IRS cache across pages', async () => {
+  it('returns sorted 990-PF grants with coarse locations, excludes future grants, and reuses the shared IRS cache across pages', async () => {
     const objectId = '202613179349103631';
     registerOrg(http, 562618866, {
       latest_object_id: objectId,
@@ -365,6 +366,11 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
       form_type: '990-PF',
       grants: [
         {
+          source: 'Form 990-PF grants paid',
+          region: null,
+          recipient_count: null,
+          noncash_description: null,
+          noncash_valuation: null,
           amount: 329_500_000,
           city: 'GENEVA',
           country: 'SZ',
@@ -375,6 +381,11 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
           state: null,
         },
         {
+          source: 'Form 990-PF grants paid',
+          region: null,
+          recipient_count: null,
+          noncash_description: null,
+          noncash_valuation: null,
           amount: 500_000,
           city: 'SEATTLE',
           country: 'US',
@@ -406,7 +417,9 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
     expect(text1).toContain('**Tax Period End:** 2025-12-31');
     expect(text1).toContain('**Next Offset:** 2');
     expect(text1).toContain('**Itemized Grants Total:** $330,525,000');
-    expect(text1).toContain('**Reported Grants Paid (Part XIV line 3a):** $330,525,000');
+    expect(text1).toContain(
+      '**Reported Grants Paid (Part XIV or former Part XV line 3a):** $330,525,000',
+    );
     expect(text1).toContain(
       '**Domestic Individual Grants Reported (990 Part IX line 2):** Not applicable for 990-PF',
     );
@@ -424,7 +437,7 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
     const irsCallsBeforePage2 = http.calls.filter((c) => isIrsHost(c.request.url)).length;
     expect(irsCallsBeforePage2).toBeGreaterThan(0);
 
-    // Page 2: tie-breaker preserves XML order, individual row omits location, 0 extra IRS calls.
+    // Page 2: tie-breaker preserves XML order, individual row keeps coarse location, 0 extra IRS calls.
     const page2 = await runToolContract(nonprofitGetGrants, {
       ein: '56-2618866',
       limit: 2,
@@ -442,11 +455,11 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
         },
         {
           amount: 25_000,
-          city: null,
-          country: null,
+          city: 'SEATTLE',
+          country: 'US',
           purpose: 'FELLOWSHIP AWARD',
           recipient: 'JANE FELLOW',
-          state: null,
+          state: 'WA',
         },
       ],
       matched: 4,
@@ -458,9 +471,7 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
 
     const text2 = renderText(page2);
     expect(text2).toContain('**Next Offset:** None (end of results)');
-    expect(text2).toContain(
-      '**City:** Not disclosed | **State:** Not disclosed | **Country:** Not disclosed',
-    );
+    expect(text2).toContain('**City:** SEATTLE | **State:** WA | **Country:** US');
     expect(text2).not.toContain('99 PRIVATE STREET');
     expect(text2).not.toContain('98101');
   });
@@ -522,16 +533,16 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
     });
   });
 
-  it('clamps limit above 200 without schema rejection and reports requested vs applied values', async () => {
+  it('clamps limit above 3000 and preserves page boundaries on both surfaces', async () => {
     const objectId = '202613179349103631';
-    const manyGrants = Array.from({ length: 205 }, (_, i) => {
+    const manyGrants = Array.from({ length: 3005 }, (_, i) => {
       const amount = 10_000 - i;
       return `<GrantOrContributionPdDurYrGrp>
         <RecipientBusinessName><BusinessNameLine1Txt>ORG ${i + 1}</BusinessNameLine1Txt></RecipientBusinessName>
         <Amt>${amount}</Amt>
       </GrantOrContributionPdDurYrGrp>`;
     }).join('');
-    const total = Array.from({ length: 205 }, (_, i) => 10_000 - i).reduce((a, b) => a + b, 0);
+    const total = (3005 * (10_000 + 6996)) / 2;
     const xml = `<Return>
       <ReturnHeader><TaxPeriodEndDt>2025-12-31</TaxPeriodEndDt><ReturnTypeCd>990PF</ReturnTypeCd></ReturnHeader>
       <ReturnData><IRS990PF><SupplementaryInformationGrp>
@@ -543,29 +554,44 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
     registerOrg(http, 562618866, { latest_object_id: objectId, name: 'BIG FOUNDATION' });
     registerIrsArchive(http, '2026_TEOS_XML_11D.zip', [{ name: `${objectId}_public.xml`, xml }]);
 
-    // Exact cap (200) emits no clamp notice.
-    const atCap = await runToolContract(nonprofitGetGrants, { ein: 562618866, limit: 200 });
+    const first = await runToolContract(nonprofitGetGrants, { ein: 562618866 });
+    expect(first.structuredContent).toMatchObject({ next_offset: 50 });
+    expect(renderText(first)).toContain('### ORG 50\n');
+    expect(renderText(first)).not.toContain('### ORG 51\n');
+
+    const atCap = await runToolContract(nonprofitGetGrants, { ein: 562618866, limit: 3000 });
     expect(atCap.isError).toBeFalsy();
     expect(atCap.structuredContent).toMatchObject({
-      matched: 205,
-      next_offset: 200,
-      total_grants: 205,
+      matched: 3005,
+      next_offset: 3000,
+      total_grants: 3005,
     });
-    expect((atCap.structuredContent as { grants: unknown[] }).grants).toHaveLength(200);
+    expect(nonprofitGetGrants.output.parse(atCap.structuredContent).grants).toHaveLength(3000);
+    expect(renderText(atCap)).toContain('### ORG 3000\n');
+    expect(renderText(atCap)).not.toContain('### ORG 3001\n');
     expect(atCap.structuredContent).not.toHaveProperty('notice');
 
-    // Above cap (500) clamps to 200 and emits notice on both surfaces.
-    const overCap = await runToolContract(nonprofitGetGrants, { ein: 562618866, limit: 500 });
+    const last = await runToolContract(nonprofitGetGrants, {
+      ein: 562618866,
+      limit: 201,
+      offset: 3000,
+    });
+    expect(last.structuredContent).toMatchObject({ next_offset: null, matched: 3005 });
+    expect(nonprofitGetGrants.output.parse(last.structuredContent).grants).toHaveLength(5);
+    expect(last.structuredContent).not.toHaveProperty('notice');
+    expect(renderText(last)).toContain('### ORG 3001\n');
+
+    const overCap = await runToolContract(nonprofitGetGrants, { ein: 562618866, limit: 3001 });
     expect(overCap.isError).toBeFalsy();
     expect(overCap.structuredContent).toMatchObject({
-      matched: 205,
-      next_offset: 200,
-      notice: 'Requested limit 500 exceeds the per-call cap of 200; applied limit 200.',
-      total_grants: 205,
+      matched: 3005,
+      next_offset: 3000,
+      notice: 'Requested limit 3001 exceeds the per-call cap of 3000; applied limit 3000.',
+      total_grants: 3005,
     });
-    expect((overCap.structuredContent as { grants: unknown[] }).grants).toHaveLength(200);
+    expect(nonprofitGetGrants.output.parse(overCap.structuredContent).grants).toHaveLength(3000);
     expect(renderText(overCap)).toContain(
-      '> Requested limit 500 exceeds the per-call cap of 200; applied limit 200.',
+      '> Requested limit 3001 exceeds the per-call cap of 3000; applied limit 3000.',
     );
   });
 
@@ -639,7 +665,7 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
       grants: [],
       itemized_amount: 0,
       notice: expect.stringContaining(
-        'Itemized Part XIV grants total $0 vs. $500,000 reported on Form 990-PF Part XIV line 3a',
+        'No rows in Form 990-PF grants paid despite $500,000 reported on Form 990-PF Part XIV or former Part XV line 3a',
       ),
       reported_amount: 500_000,
       total_grants: 0,
@@ -648,6 +674,104 @@ describe('nonprofitGetGrants — Form 990-PF, filtering, pagination, and caching
 });
 
 describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
+  it('reconciles unfiltered totals by line and pages grouped assistance alongside named grants', async () => {
+    const objectId = '202611339349306831';
+    const xml = `<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd></ReturnHeader>
+      <IRS990>
+        <GrantsToDomesticOrgsGrp><TotalAmt>30</TotalAmt></GrantsToDomesticOrgsGrp>
+        <GrantsToDomesticIndividualsGrp><TotalAmt>11</TotalAmt></GrantsToDomesticIndividualsGrp>
+        <ForeignGrantsGrp><TotalAmt>60</TotalAmt></ForeignGrantsGrp>
+      </IRS990>
+      <IRS990ScheduleF>
+        <GrantsToOrgOutsideUSGrp><RegionTxt>Asia</RegionTxt><PurposeOfGrantTxt>Books</PurposeOfGrantTxt><CashGrantAmt>40</CashGrantAmt></GrantsToOrgOutsideUSGrp>
+        <ForeignIndividualsGrantsGrp><RegionTxt>Europe</RegionTxt><RecipientCnt>2</RecipientCnt>
+          <TypeOfAssistanceTxt>Food aid</TypeOfAssistanceTxt><CashGrantAmt>0</CashGrantAmt>
+          <NonCashAssistanceAmt>20</NonCashAssistanceAmt><DescriptionOfNonCashAsstTxt>Rice &amp; beans</DescriptionOfNonCashAsstTxt>
+          <ValuationMethodUsedDesc>Cost</ValuationMethodUsedDesc></ForeignIndividualsGrantsGrp>
+      </IRS990ScheduleF>
+      <IRS990ScheduleI>
+        <RecipientTable><RecipientBusinessName><BusinessNameLine1Txt>Local Pantry</BusinessNameLine1Txt></RecipientBusinessName>
+          <PurposeOfGrantTxt>Food aid</PurposeOfGrantTxt><NonCashAssistanceAmt>30</NonCashAssistanceAmt>
+          <NonCashAssistanceDesc>Food</NonCashAssistanceDesc><ValuationMethodUsedDesc>APR</ValuationMethodUsedDesc></RecipientTable>
+        <GrantsOtherAsstToIndivInUSGrp><GrantTypeTxt>Food aid</GrantTypeTxt><CashGrantAmt>10</CashGrantAmt></GrantsOtherAsstToIndivInUSGrp>
+      </IRS990ScheduleI></Return>`;
+    registerOrg(http, 200049703, { latest_object_id: objectId, name: 'Aid' });
+    registerIrsArchive(http, '2026_TEOS_XML_05A.zip', [{ name: `${objectId}_public.xml`, xml }]);
+    const query = { ein: '20-0049703', purpose: 'FoOd', limit: 2 };
+    const page = await runToolContract(nonprofitGetGrants, query);
+    expect(page.structuredContent).toMatchObject({
+      total_grants: 4,
+      matched: 3,
+      next_offset: 2,
+      itemized_amount: 30,
+      reported_amount: 30,
+      notice: 'Schedule I Part III rows total $10 vs. $11 reported on Form 990 Part IX line 2.',
+      grants: [
+        { recipient: 'Local Pantry', noncash_description: 'Food', noncash_valuation: 'APR' },
+        {
+          recipient: 'Recipient not named on this schedule',
+          region: 'Europe',
+          recipient_count: 2,
+          source: 'Form 990 Schedule F Part III',
+          amount: 0,
+          noncash_amount: 20,
+          noncash_description: 'Rice & beans',
+          noncash_valuation: 'Cost',
+        },
+      ],
+    });
+    const text = renderText(page);
+    for (const value of [
+      'Schedule I Part III rows total $10',
+      'Form 990 Schedule F Part III',
+      'Europe',
+      'Recipient count:** 2',
+      'Rice & beans',
+      'Cost',
+      'APR',
+      'Cash Amount:** $0',
+    ]) {
+      expect(text).toContain(value);
+    }
+    const next = await runToolContract(nonprofitGetGrants, { ...query, offset: 2 });
+    expect(next.structuredContent).toMatchObject({
+      grants: [
+        {
+          recipient_count: null,
+          source: 'Form 990 Schedule I Part III',
+          amount: 10,
+          purpose: 'Food aid',
+        },
+      ],
+      next_offset: null,
+    });
+    expect(renderText(next)).toContain('**Recipient count:** Not reported');
+    const named = await runToolContract(nonprofitGetGrants, { ...query, recipient: 'pantry' });
+    expect(named.structuredContent).toMatchObject({ matched: 1, total_grants: 4 });
+    const label = await runToolContract(nonprofitGetGrants, { ...query, recipient: 'schedule' });
+    expect(label.structuredContent).toMatchObject({ matched: 0, grants: [] });
+    expect(renderText(label)).toContain('Zero of 4');
+  });
+
+  it('distinguishes unpriced rows from a missing schedule or a reported zero', async () => {
+    const objectId = '202611339349306831';
+    const xml = `<Return><ReturnHeader><ReturnTypeCd>990</ReturnTypeCd></ReturnHeader>
+      <IRS990><ForeignGrantsGrp><TotalAmt>10</TotalAmt></ForeignGrantsGrp></IRS990>
+      <IRS990ScheduleI><RecipientTable><PurposeOfGrantTxt>Food</PurposeOfGrantTxt></RecipientTable></IRS990ScheduleI>
+      <IRS990ScheduleF><GrantsToOrgOutsideUSGrp><CashGrantAmt>7</CashGrantAmt></GrantsToOrgOutsideUSGrp></IRS990ScheduleF>
+    </Return>`;
+    registerOrg(http, 200049703, { latest_object_id: objectId, name: 'Aid' });
+    registerIrsArchive(http, '2026_TEOS_XML_05A.zip', [{ name: `${objectId}_public.xml`, xml }]);
+    const result = await runToolContract(nonprofitGetGrants, { ein: 200049703 });
+    expect(result.structuredContent).toMatchObject({
+      itemized_amount: null,
+      total_grants: 2,
+      notice: expect.stringContaining('Schedule F Parts II and III rows total $7 vs. $10'),
+    });
+    expect(renderText(result)).toContain('Incomplete');
+    expect(renderText(result)).toContain('Schedule F Parts II and III rows total $7 vs. $10');
+  });
+
   it('renders 990 Schedule I grants with cash+noncash sorting, leading-zero EINs, foreign addresses, and composed discrepancy + Part IX notice', async () => {
     const objectId = '202611339349306831';
     registerOrg(http, 42103580, {
@@ -670,6 +794,11 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
       grants: [
         {
           amount: 100_000,
+          source: 'Form 990 Schedule I Part II',
+          region: null,
+          recipient_count: null,
+          noncash_description: null,
+          noncash_valuation: null,
           city: 'SAN JUAN',
           country: 'RQ',
           noncash_amount: 250_000,
@@ -680,6 +809,11 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
         },
         {
           amount: 250_000,
+          source: 'Form 990 Schedule I Part II',
+          region: null,
+          recipient_count: null,
+          noncash_description: null,
+          noncash_valuation: null,
           city: 'SAN FRANCISCO',
           country: 'US',
           noncash_amount: null,
@@ -694,7 +828,7 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
       name: 'President & Fellows *Test*',
       next_offset: null,
       notice:
-        'Itemized Schedule I Part II grants total $600,000 vs. $4,516,868 reported on Form 990 Part IX line 1 (Schedule I Part II only itemizes domestic organization grants over $5,000, and filers occasionally report rounding or scope differences). Form 990 Part IX also reports $136,379 in grants to domestic individuals (Part IX line 2) and $24,368,329 in foreign grants (Part IX line 3 / Schedule F), which are outside Schedule I Part II and not itemized here.',
+        'Schedule I Part II rows total $600,000 vs. $4,516,868 reported on Form 990 Part IX line 1. No rows in Schedule I Part III despite $136,379 reported on Form 990 Part IX line 2. No rows in Schedule F Parts II and III despite $24,368,329 reported on Form 990 Part IX line 3.',
       object_id: objectId,
       propublica_url: 'https://projects.propublica.org/nonprofits/organizations/42103580',
       reported_amount: 4_516_868,
@@ -744,7 +878,7 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
       matched: 0,
       next_offset: null,
       notice:
-        'The newest Form 990 lists no itemized domestic organization grants in Schedule I Part II, while Part IX reports $236,024,647 in grants to domestic individuals (Part IX line 2) and $27,456,568 in foreign grants (Part IX line 3 / Schedule F), which are outside Schedule I Part II and not itemized here.',
+        'No rows in Schedule I Part III despite $236,024,647 reported on Form 990 Part IX line 2. No rows in Schedule F Parts II and III despite $27,456,568 reported on Form 990 Part IX line 3. The newest Form 990 return lists no itemized grants.',
       reported_amount: null,
       total_grants: 0,
     });
@@ -783,7 +917,26 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
     });
   });
 
-  it('handles sparse Form 990 with only one non-zero excluded Part IX total and omitted upstream data_source', async () => {
+  it('distinguishes an absent Schedule F from a row reporting zero', async () => {
+    const objectId = '202640829349300109';
+    const xml = SAMPLE_990_RED_CROSS_XML.replace(
+      '</ReturnData>',
+      `<IRS990ScheduleF>
+      <GrantsToOrgOutsideUSGrp><CashGrantAmt>0</CashGrantAmt></GrantsToOrgOutsideUSGrp>
+    </IRS990ScheduleF></ReturnData>`,
+    );
+    registerOrg(http, 530196605, { latest_object_id: objectId, name: 'Aid' });
+    registerIrsArchive(http, '2026_TEOS_XML_03A.zip', [{ name: `${objectId}_public.xml`, xml }]);
+    const res = await runToolContract(nonprofitGetGrants, { ein: 530196605 });
+    expect(res.structuredContent).toMatchObject({
+      notice:
+        'No rows in Schedule I Part III despite $236,024,647 reported on Form 990 Part IX line 2. Schedule F Parts II and III rows total $0 vs. $27,456,568 reported on Form 990 Part IX line 3.',
+    });
+    expect(renderText(res)).toContain('No rows in Schedule I Part III');
+    expect(renderText(res)).toContain('Schedule F Parts II and III rows total $0');
+  });
+
+  it('handles sparse Form 990 with one non-zero Part IX total missing rows and omitted upstream data_source', async () => {
     const objectId = '202640829349300109';
     const xml = `<Return>
       <ReturnHeader><TaxPeriodEndDt>2025-06-30</TaxPeriodEndDt><ReturnTypeCd>990</ReturnTypeCd></ReturnHeader>
@@ -831,7 +984,7 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
       itemized_amount: 10_000,
       name: '',
       notice:
-        'Form 990 Part IX also reports $50,000 in foreign grants (Part IX line 3 / Schedule F), which are outside Schedule I Part II and not itemized here.',
+        'No rows in Schedule F Parts II and III despite $50,000 reported on Form 990 Part IX line 3.',
       reported_amount: 10_000,
       strein: '53-0196605',
       total_grants: 1,
@@ -847,6 +1000,26 @@ describe('nonprofitGetGrants — Form 990 Schedule I & Part IX totals', () => {
 });
 
 describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file', () => {
+  it('labels the reported 990-EZ grant total independently of itemization', async () => {
+    const objectId = '202611269349201811';
+    const xml = SAMPLE_990_EZ_XML.replace(
+      '<IRS990EZ />',
+      '<IRS990EZ><GrantsAndSimilarAmountsPaidAmt>133275</GrantsAndSimilarAmountsPaidAmt></IRS990EZ>',
+    );
+    registerOrg(http, 203435845, { latest_object_id: objectId, name: 'Charity' });
+    registerIrsArchive(http, '2026_TEOS_XML_05A.zip', [{ name: `${objectId}_public.xml`, xml }]);
+    const res = await runToolContract(nonprofitGetGrants, { ein: '20-3435845' });
+    expect(res.structuredContent).toMatchObject({
+      reported_amount: 133275,
+      itemized_amount: null,
+      grants: [],
+      notice: expect.stringContaining('Schedule O'),
+    });
+    expect(renderText(res)).toContain('Reported Grants Paid (990-EZ Part I line 10):** $133,275');
+    expect(renderText(res)).toContain('Schedule O');
+    expect(renderText(res)).not.toContain('vs.');
+  });
+
   it('returns empty success with distinct 990-EZ notice and form-specific labels (composed with clamp notice)', async () => {
     const objectId = '202621869349200002';
     registerOrg(http, 931274250, {
@@ -858,7 +1031,7 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
       { name: `${objectId}_public.xml`, xml: SAMPLE_990_EZ_XML },
     ]);
 
-    const res = await runToolContract(nonprofitGetGrants, { ein: '93-1274250', limit: 300 });
+    const res = await runToolContract(nonprofitGetGrants, { ein: '93-1274250', limit: 3001 });
     expect(res.isError).toBeFalsy();
     expect(res.structuredContent).toMatchObject({
       domestic_individual_grants_reported: null,
@@ -869,7 +1042,7 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
       matched: 0,
       next_offset: null,
       notice:
-        'Requested limit 300 exceeds the per-call cap of 200; applied limit 200. The newest e-filed return is Form 990-EZ, which does not include an itemized grant schedule.',
+        'Requested limit 3001 exceeds the per-call cap of 3000; applied limit 3000. Form 990-EZ has no itemized grant schedule. Filers may list recipients on Schedule O.',
       object_id: objectId,
       reported_amount: null,
       tax_period_end: '2025-12-31',
@@ -878,7 +1051,7 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
 
     const text = renderText(res);
     expect(text).toContain('**Itemized Grants Total:** Not applicable for 990-EZ');
-    expect(text).toContain('**Reported Grants Total:** Not applicable for 990-EZ');
+    expect(text).toContain('**Reported Grants Paid (990-EZ Part I line 10):** Not reported');
     expect(text).toContain(
       '**Domestic Individual Grants Reported (990 Part IX line 2):** Not applicable for 990-EZ',
     );
@@ -915,6 +1088,11 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
       grants: [
         {
           amount: 5_000,
+          source: 'Form 990-PF grants paid',
+          region: null,
+          recipient_count: null,
+          noncash_description: null,
+          noncash_valuation: null,
           city: null,
           country: null,
           noncash_amount: null,
@@ -948,7 +1126,7 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
         name: 'Holy Family Parish Catholic Church',
       });
 
-      const res = await runToolContract(nonprofitGetGrants, { ein: '91-0597007', limit: 250 });
+      const res = await runToolContract(nonprofitGetGrants, { ein: '91-0597007', limit: 3001 });
       expect(res.isError).toBeFalsy();
       expect(res.structuredContent).toEqual({
         data_source: 'ProPublica Nonprofit Explorer API',
@@ -962,7 +1140,7 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
         name: 'Holy Family Parish Catholic Church',
         next_offset: null,
         notice:
-          'Requested limit 250 exceeds the per-call cap of 200; applied limit 200. ProPublica reports no newest e-file object ID (latest_object_id) for this organization, so itemized grants cannot be read from an IRS Form 990 XML return.',
+          'Requested limit 3001 exceeds the per-call cap of 3000; applied limit 3000. ProPublica reports no newest e-file object ID (latest_object_id) for this organization, so itemized grants cannot be read from an IRS Form 990 XML return.',
         object_id: null,
         propublica_url: 'https://projects.propublica.org/nonprofits/organizations/910597007',
         reported_amount: null,
@@ -1004,6 +1182,48 @@ describe('nonprofitGetGrants — Form 990-EZ, unknown forms, and missing e-file'
 });
 
 describe('nonprofitGetGrants — errors, cancellation, input validation, and descriptions', () => {
+  it('directs callers to the filing on a permanent size refusal, preserving the profile', async () => {
+    const id = '202613179349103631';
+    const ein = 562618866;
+    const viewer = `https://projects.propublica.org/nonprofits/organizations/${ein}/${id}/full`;
+    registerOrg(http, ein, { latest_object_id: id, name: 'BIG FOUNDATION' });
+    const url = `${ARCHIVE_BASE}/2026_TEOS_XML_11D.zip`;
+    const zip = buildZip([{ name: `${id}_public.xml`, xml: SAMPLE_990_PF_XML }]);
+    const view = new DataView(zip.buffer);
+    const cd = view.getUint32(zip.length - 6, true);
+    view.setUint32(cd + 24, 314_572_801, true);
+    http.route({ match: IRS_DOWNLOADS_PAGE_URL, respond: () => new Response(url) });
+    http.route({ match: url, respond: serveZipRange(zip) });
+
+    const grants = await runToolContract(nonprofitGetGrants, { ein });
+    expect(errorEnvelope(grants)).toMatchObject({
+      message: expect.stringContaining(viewer),
+      data: {
+        reason: 'efile_too_large',
+        retryable: false,
+        recovery: { hint: expect.stringContaining('ProPublica') },
+      },
+    });
+    expect(renderText(grants)).toContain('efile_too_large');
+    expect(renderText(grants)).toContain(viewer);
+    expect(renderText(grants)).not.toContain('Wait a moment');
+
+    const profile = await runToolContract(nonprofitGetOrganization, {
+      ein,
+      include_return_detail: true,
+    });
+    expect(profile.structuredContent).toMatchObject({
+      newest_efile: null,
+      latest_full_text_url: viewer,
+      notice: expect.stringContaining(viewer),
+    });
+    for (const result of [grants, profile]) {
+      expect(renderText(result)).toContain('314572801');
+      expect(renderText(result)).toContain('314572800');
+      expect(JSON.stringify(result.structuredContent)).toContain('314572801');
+    }
+  });
+
   it('propagates unknown EIN as not_found with declared recovery on both surfaces and zero IRS calls', async () => {
     http.route({
       match: `${PROPUBLICA_ORG_BASE}/999999999.json`,
@@ -1125,6 +1345,21 @@ describe('nonprofitGetGrants — errors, cancellation, input validation, and des
       data: { reason: 'invalid_arguments' },
     });
     expect(http.calls).toHaveLength(0);
+  });
+
+  it('distinguishes the PF grant value from cash and allows reported government EINs', () => {
+    expect(z.toJSONSchema(nonprofitGetGrants.output)).toMatchObject({
+      properties: {
+        grants: {
+          items: {
+            properties: {
+              amount: { description: expect.stringContaining('without a cash/non-cash split') },
+              recipient_ein: { description: expect.stringContaining('including government') },
+            },
+          },
+        },
+      },
+    });
   });
 
   it('passes all cross-tool description formatting hygiene rules and omits .max() on limit', () => {

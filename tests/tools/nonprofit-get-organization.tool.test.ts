@@ -971,6 +971,9 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
         <PersonNm>MARYANA ISKANDER</PersonNm>
         <TitleTxt>CHIEF EXECUTIVE OFFICER</TitleTxt>
         <AverageHoursPerWeekRt>40.00</AverageHoursPerWeekRt>
+        <AverageHoursPerWeekRltdOrgRt>5.75</AverageHoursPerWeekRltdOrgRt>
+        <IndividualTrusteeOrDirectorInd>X</IndividualTrusteeOrDirectorInd>
+        <OfficerInd>X</OfficerInd>
         <ReportableCompFromOrgAmt>530923</ReportableCompFromOrgAmt>
         <ReportableCompFromRltdOrgAmt>0</ReportableCompFromRltdOrgAmt>
         <OtherCompensationAmt>22437</OtherCompensationAmt>
@@ -1034,6 +1037,8 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
             name: 'MARYANA ISKANDER',
             title: 'CHIEF EXECUTIVE OFFICER',
             hours_per_week: 40,
+            hours_per_week_related: 5.75,
+            roles: ['Individual trustee or director', 'Officer'],
             pay_from_organization: 530923,
             pay_from_related: 0,
             other_compensation: 22437,
@@ -1059,7 +1064,11 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
     expect(text).toContain('$21,645,032');
     expect(text).toContain('$21,820,376');
     expect(text).toContain('**Program Expense Ratio:** 77.1% (0.771)');
-    expect(text).toContain('### Officers, Directors, Trustees, and Key Employees (2)');
+    expect(text).toContain('### Reported Compensation (2)');
+    expect(text).toContain('Roles: Individual trustee or director, Officer');
+    expect(text).toContain('Related hours/wk: 5.75');
+    expect(text).toContain('Related hours/wk: Not reported');
+    expect(text).toContain('Roles: Not reported');
     expect(text).toContain('MARYANA ISKANDER');
     expect(text).toContain('$530,923');
     expect(text).toContain('$22,437');
@@ -1098,6 +1107,13 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
         <AverageHrsPerWkDevotedToPosRt>5</AverageHrsPerWkDevotedToPosRt>
         <CompensationAmt>0</CompensationAmt>
       </OfficerDirectorTrusteeEmplGrp>
+      <CompensationHighestPaidEmplGrp>
+        <PersonNm>EZ Employee</PersonNm>
+        <AverageHoursPerWeekRt>10</AverageHoursPerWeekRt>
+        <CompensationAmt>10476</CompensationAmt>
+        <EmployeeBenefitsAmt>0</EmployeeBenefitsAmt>
+        <ExpenseAccountAmt>0</ExpenseAccountAmt>
+      </CompensationHighestPaidEmplGrp>
     </IRS990EZ>
   </ReturnData>
 </Return>`;
@@ -1121,6 +1137,13 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
         <EmployeeBenefitProgramAmt>15000</EmployeeBenefitProgramAmt>
         <ExpenseAccountOtherAllwncAmt>2500</ExpenseAccountOtherAllwncAmt>
       </OfficerDirTrstKeyEmplGrp>
+      <CompensationHighestPaidEmplGrp>
+        <PersonNm>PF Employee</PersonNm>
+        <AverageHrsPerWkDevotedToPosRt>37.5</AverageHrsPerWkDevotedToPosRt>
+        <CompensationAmt>130000</CompensationAmt>
+        <EmployeeBenefitsAmt>9500</EmployeeBenefitsAmt><ExpenseAccountAmt>250</ExpenseAccountAmt>
+        <ForeignAddress><AddressLine1Txt>Hidden Street</AddressLine1Txt></ForeignAddress>
+      </CompensationHighestPaidEmplGrp>
     </IRS990PF>
   </ReturnData>
 </Return>`;
@@ -1161,10 +1184,20 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
           {
             name: 'JANE DOE',
             title: 'PRESIDENT',
+            roles: null,
             hours_per_week: 5,
             pay_from_organization: 0,
             pay_from_related: null,
             other_compensation: null,
+          },
+          {
+            name: 'EZ Employee',
+            roles: ['Highest compensated employee'],
+            hours_per_week: 10,
+            hours_per_week_related: null,
+            pay_from_organization: 10476,
+            pay_from_related: null,
+            other_compensation: 0,
           },
         ],
       },
@@ -1202,10 +1235,20 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
           {
             name: 'ALEX SMITH',
             title: 'VP & CHIEF INVESTMENT OFFICER',
+            roles: null,
             hours_per_week: 40,
             pay_from_organization: 400000,
             pay_from_related: null,
             other_compensation: 17500,
+          },
+          {
+            name: 'PF Employee',
+            roles: ['Highest compensated employee'],
+            hours_per_week: 37.5,
+            hours_per_week_related: null,
+            pay_from_organization: 130000,
+            pay_from_related: null,
+            other_compensation: 9750,
           },
         ],
       },
@@ -1216,6 +1259,16 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
     expect(pfText).toContain('## Newest E-file Detail (990-PF, period ending 2025-12-31)');
     expect(pfText).toContain('VP & CHIEF INVESTMENT OFFICER');
     expect(pfText).toContain('$17,500');
+    expect(pfText).toContain('PF Employee');
+    expect(pfText).toContain('$9,750');
+    expect(pfJson).not.toContain('Hidden Street');
+    expect(ezText).toContain('EZ Employee');
+    expect(ezText).toContain('Roles: No role checkboxes on 990-EZ');
+    expect(pfText).toContain('Roles: No role checkboxes on 990-PF');
+    for (const text of [ezText, pfText]) {
+      expect(text).toContain('Roles: Highest compensated employee');
+      expect(text).toContain('Related hours/wk: Not applicable for 990-');
+    }
     expect(pfText).toContain('Not applicable for 990-PF');
   });
 
@@ -1450,7 +1503,7 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
     const text = renderText(res.content);
     expect(text).toContain('## Newest E-file Detail (990, period ending Not on record)');
     expect(text).toContain('**Program Expense Ratio:** Not reported');
-    expect(text).toContain('### Officers, Directors, Trustees, and Key Employees (0)');
+    expect(text).toContain('### Reported Compensation (0)');
     expect(text).toContain('*None reported on this return.*');
   });
 
@@ -1462,6 +1515,7 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
         <IRS990>
           <Form990PartVIISectionAGrp>
             <PersonNm>ORIGINAL CEO</PersonNm>
+            <OfficerInd>X</OfficerInd>
             <TitleTxt>CEO</TitleTxt>
             <ReportableCompFromOrgAmt>250000</ReportableCompFromOrgAmt>
           </Form990PartVIISectionAGrp>
@@ -1499,6 +1553,13 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
     expect(callerA.newest_efile).not.toBeNull();
     callerA.newest_efile!.functional_expenses!.total = 999;
     callerA.newest_efile!.people[0]!.name = 'CORRUPTED';
+    const cached = await irsEfileModule
+      .getIrsEfileService()
+      .getEfileReturn(objectId, createMockContext());
+    if (cached.status !== 'found') expect.unreachable();
+    expect(cached.filing.people[0]?.roles).toEqual(['Officer']);
+    expect(Object.isFrozen(cached.filing.people[0]?.roles)).toBe(true);
+    callerA.newest_efile!.people[0]!.roles!.pop();
     callerA.newest_efile!.people.pop();
 
     const callerB = await nonprofitGetOrganization.handler(
@@ -1508,6 +1569,7 @@ describe('nonprofitGetOrganization — opt-in newest_efile detail (#46)', () => 
     expect(callerB.newest_efile?.functional_expenses?.total).toBe(1_000_000);
     expect(callerB.newest_efile?.people).toHaveLength(1);
     expect(callerB.newest_efile?.people[0]?.name).toBe('ORIGINAL CEO');
+    expect(callerB.newest_efile?.people[0]?.roles).toEqual(['Officer']);
   });
 
   it('renders Not applicable for 990T on functional expenses and program expense ratio for non-990 form types', () => {

@@ -463,6 +463,21 @@ describe('fetchByteRange safety invariants', () => {
     expect(http.calls).toHaveLength(0);
   });
 
+  it('keeps the default range ceiling independent of the XML limit', async () => {
+    const url = 'https://apps.irs.gov/pub/epostcard/990/xml/2026/test.zip';
+    http.route({
+      match: url,
+      respond: () =>
+        new Response(null, {
+          headers: { 'Content-Range': 'bytes 0-34603008/34603009' },
+          status: 206,
+        }),
+    });
+    await expect(fetchByteRange(url, 'bytes=0-34603008', makeFetchCtx())).rejects.toThrow(
+      'exceeds limit of 34603008 bytes',
+    );
+  });
+
   it('cancels an HTTP 206 response unread when Content-Range exceeds maxBytes', async () => {
     let cancelCalled = false;
     let chunksPulled = 0;
@@ -503,7 +518,13 @@ describe('fetchByteRange safety invariants', () => {
     expect(chunksPulled).toBeLessThanOrEqual(1);
   });
 
-  it('rejects oversized entry.compressedSize before issuing any Range request', async () => {
+  it.each([
+    { compressedSize: 2_000_000, uncompressedSize: 1_000, max: 4_096 },
+    { compressedSize: 34_603_009, uncompressedSize: 50_000_000 },
+    { compressedSize: 18_009_119, uncompressedSize: 314_572_801 },
+    { compressedSize: 34_603_008, uncompressedSize: 314_572_800, accepted: true },
+  ])('checks declared sizes before issuing any Range request (%o)', async (sizes) => {
+    const { compressedSize, uncompressedSize, max, accepted } = sizes;
     const meta = {
       cdOffset: 100,
       cdSize: 100,
@@ -516,23 +537,29 @@ describe('fetchByteRange safety invariants', () => {
       url: 'https://apps.irs.gov/pub/epostcard/990/xml/2026/test.zip',
     };
     const entry = {
-      compressedSize: 2_000_000,
+      compressedSize,
       crc32: 0,
       filename: '202611009349300001_public.xml',
       localHeaderOffset: 0,
       method: ZIP_METHOD_DEFLATE,
       nameLen: 29,
       objectId: '202611009349300001',
-      uncompressedSize: 1_000,
+      uncompressedSize,
       windowEnd: 75,
       windowOffset: 0,
     };
 
-    await expect(
-      fetchAndDecompressMember(meta, entry, makeFetchCtx(), 4_096),
-    ).rejects.toMatchObject({
+    if (accepted) {
+      http.route({ match: meta.url, respond: () => new Response(null, { status: 503 }) });
+      await expect(fetchAndDecompressMember(meta, entry, makeFetchCtx())).rejects.toMatchObject({
+        data: { reason: 'upstream_error', retryable: true },
+      });
+      expect(http.calls).toHaveLength(1);
+      return;
+    }
+    await expect(fetchAndDecompressMember(meta, entry, makeFetchCtx(), max)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
-      data: { reason: 'upstream_error', retryable: true },
+      data: { reason: 'efile_too_large', retryable: false },
     });
     expect(http.calls).toHaveLength(0);
   });
