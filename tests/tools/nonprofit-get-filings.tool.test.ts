@@ -30,6 +30,7 @@ const makeFiling = (overrides: Partial<Filing> = {}): Filing => ({
   investment_income: 100_000,
   tax_exempt_bond_investment_income: null,
   royalties: null,
+  gross_rents: null,
   net_rental_income: null,
   net_gain_from_asset_sales: null,
   gaming_gross: null,
@@ -191,6 +192,40 @@ describe('nonprofitGetFilings', () => {
     expect(text).toContain('**Gaming and Fundraising Net:** $6,197');
   });
 
+  it('preserves reported 990 revenue, investment income and net rent independently', async () => {
+    mockSingleFiling({
+      formtype: 0,
+      totrevenue: 500,
+      invstmntinc: 100,
+      grsrntsreal: 30,
+      grsrntsprsnl: 7,
+      grsrents: 999,
+      netrntlinc: -13,
+    });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        { total_revenue: 500, investment_income: 100, gross_rents: 37, net_rental_income: -13 },
+      ],
+    });
+    expect(renderText(result.content)).toContain('**Gross Rents:** $37');
+    expect(renderText(result.content)).toContain('**Net Rental Income:** $-13');
+  });
+
+  it.each([
+    { formtype: 0, grsrntsreal: 15 },
+    { formtype: 0, grsrntsprsnl: 15 },
+    { formtype: 0, grsrntsreal: null, grsrntsprsnl: 0 },
+    { formtype: 0, grsrntsreal: 0, grsrntsprsnl: null },
+    { formtype: 2, grsrents: null },
+    { formtype: 2, grsrntsreal: 30, grsrntsprsnl: 7 },
+  ])('leaves incomplete gross rents unextracted for %j', async (fields) => {
+    mockSingleFiling({ ...fields, totrevenue: 100, netrntlinc: 50 });
+    const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
+    expect(result.structuredContent).toMatchObject({ filings: [{ gross_rents: null }] });
+    expect(renderText(result.content)).toContain('**Gross Rents:** Not extracted');
+  });
+
   it('keeps reported 990 losses and ignores misleading EZ and PF fields', async () => {
     mockSingleFiling({
       formtype: 0,
@@ -252,6 +287,9 @@ describe('nonprofitGetFilings', () => {
   it('does not borrow 990 lines or reconstruct gaming net for a sparse EZ', async () => {
     mockSingleFiling({
       formtype: 1,
+      grsrents: 99,
+      grsrntsreal: 30,
+      grsrntsprsnl: 7,
       netgnls: 1,
       netincsales: 2,
       miscrevtot11e: 3,
@@ -273,6 +311,7 @@ describe('nonprofitGetFilings', () => {
           gaming_direct_expenses: null,
           gaming_net: null,
           gaming_and_fundraising_net: 6197,
+          gross_rents: null,
           net_rental_income: null,
           net_gain_from_asset_sales: null,
           net_inventory_sales: null,
@@ -286,6 +325,7 @@ describe('nonprofitGetFilings', () => {
     expect(text).toContain('**Gaming Net:** Not applicable for 990-EZ');
     expect(text).toContain('**Gaming Direct Expenses:** Not applicable for 990-EZ');
     expect(text).toContain('**Net Rental Income:** Not applicable for 990-EZ');
+    expect(text).toContain('**Gross Rents:** Not applicable for 990-EZ');
     expect(text).toContain('**Other Salaries & Wages:** Not applicable for 990-EZ');
     expect(text).toContain('**Membership Dues:** Not extracted');
     expect(text).toContain('**Other Revenue:** Not extracted');
@@ -354,7 +394,7 @@ describe('nonprofitGetFilings', () => {
     }
   });
 
-  it('maps 990-PF Part I revenue lines from real upstream shapes without mapping gross rents', async () => {
+  it('maps 990-PF gross rents separately from unextracted net rental income', async () => {
     vi.spyOn(svcModule, 'getNonprofitExplorerService').mockReturnValue({
       search: vi.fn(),
       getOrganization: vi.fn().mockResolvedValue({
@@ -432,6 +472,7 @@ describe('nonprofitGetFilings', () => {
       filings: [
         {
           tax_prd_yr: 2024,
+          gross_rents: 739_314,
           net_rental_income: null,
           net_gain_from_asset_sales: 309_983_743,
           net_inventory_sales: 11_389_033,
@@ -477,7 +518,8 @@ describe('nonprofitGetFilings', () => {
     expect(text).toContain('**Net Gain from Asset Sales:** $332,724');
     expect(text).toContain('**Net Rental Income:** Not extracted');
     expect(text).toContain('**Other Salaries & Wages:** Not extracted');
-    expect(text).not.toContain('$739,314');
+    expect(text).toContain('**Gross Rents:** $739,314');
+    expect(text).not.toContain('**Net Rental Income:** $739,314');
     expect(text).not.toContain('**Net Rental Income:** Not applicable for 990-PF');
     expect(text).not.toContain('**Other Salaries & Wages:** Not applicable for 990-PF');
     const pfNotes = text.slice(text.indexOf('## Notes applying to every 990-PF'));
@@ -533,6 +575,7 @@ describe('nonprofitGetFilings', () => {
   it('documents 990-PF mappings and unextracted lines in output schema descriptions', () => {
     const props = nonprofitGetFilings.output.shape.filings.element.shape;
     for (const key of [
+      'gross_rents',
       'net_rental_income',
       'net_gain_from_asset_sales',
       'net_inventory_sales',
@@ -626,6 +669,9 @@ describe('nonprofitGetFilings', () => {
         totexcapls: -40,
         grsprofitbus: 50,
         otherincamt: 60,
+        grsrntsreal: 10,
+        grsrntsprsnl: 20,
+        grsrents: 30,
         netrntlinc: 70,
       });
       const result = await runToolContract(nonprofitGetFilings, { ein: 530196605 });
@@ -636,6 +682,7 @@ describe('nonprofitGetFilings', () => {
           {
             form_type_note: note,
             royalties: null,
+            gross_rents: null,
             net_rental_income: null,
             net_gain_from_asset_sales: null,
             net_inventory_sales: null,
@@ -650,6 +697,7 @@ describe('nonprofitGetFilings', () => {
       expect(text).toContain(note);
       expect(text).toContain('**Royalties:** Unknown form type');
       expect(text).toContain('**Net Rental Income:** Unknown form type');
+      expect(text).toContain('**Gross Rents:** Unknown form type');
       expect(text).toContain('**Net Gain from Asset Sales:** Unknown form type');
       expect(text).toContain('**Net Inventory Sales:** Unknown form type');
       expect(text).toContain('**Other Revenue:** Unknown form type');

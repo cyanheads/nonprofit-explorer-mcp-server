@@ -183,6 +183,12 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
               .describe(
                 'Royalties in USD, 990 VIII 5 (royaltsinc). Null when unextracted or inapplicable to EZ/PF.',
               ),
+            gross_rents: z
+              .number()
+              .nullable()
+              .describe(
+                'Gross rents in USD from 990-PF Part I line 5a column (a) (grsrents) or 990 Part VIII line 6a (grsrntsreal plus grsrntsprsnl). Both 990 components are required. Null when unextracted or inapplicable to 990-EZ.',
+              ),
             net_rental_income: z
               .number()
               .nullable()
@@ -629,6 +635,7 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
         `**Tax-Exempt Bond Investment Income:** ${money(f.tax_exempt_bond_investment_income, only990)}`,
       );
       lines.push(`**Royalties:** ${money(f.royalties, only990)}`);
+      lines.push(`**Gross Rents:** ${money(f.gross_rents, nonEz)}`);
       lines.push(`**Net Rental Income:** ${money(f.net_rental_income, nonEz)}`);
       lines.push(`**Net Gain from Asset Sales:** ${money(f.net_gain_from_asset_sales, knownForm)}`);
       lines.push(`**Net Inventory Sales:** ${money(f.net_inventory_sales, knownForm)}`);
@@ -740,14 +747,14 @@ export const nonprofitGetFilings = tool('nonprofit_get_filings', {
       if (form === '990-PF') {
         lines.push(
           '990-PF investment income is Part I column (a), lines 3–4: savings interest plus dividends and securities interest; excludes capital gains, rents, and net investment income. Both components must be extracted. The distributable amount is a payout requirement, not actual payments or a compliance measure.',
-          'Part I column (a) also reports net gain or loss on asset sales (6a), net inventory sales (10c), and other revenue (11). Net rental income (5b) and other employee salaries and wages (14) exist on Form 990-PF but are not extracted. Null applicable figures mean not extracted.',
+          'Part I column (a) also reports gross rents (5a), net gain or loss on asset sales (6a), net inventory sales (10c), and other revenue (11). Net rental income (5b) and other employee salaries and wages (14) exist on Form 990-PF but are not extracted. Null applicable figures mean not extracted.',
           'Grants paid are per books. Charitable disbursements use the cash basis (I 26(d)). Neither figure alone establishes qualifying distributions.',
           'On newer / older forms, minimum investment return appears at IX 6 / X 6 and the distributable amount at X 7 / XI 7. This year’s undistributed income (XII 6f / XIII 6f, column (d)) is due by the end of the following year. The section 4942 question (VI-B 2a / VII-B 2a) covers prior years.',
         );
       } else {
         lines.push(
           form === '990'
-            ? 'Part VIII reports income from investing tax-exempt bond proceeds (4), royalties (5), net rental income (6d), net gain or loss on asset sales (7d), gaming gross, direct expenses and net (VIII 9a/9b/9c), net inventory sales (10c) and other revenue (11e).'
+            ? 'Part VIII reports income from investing tax-exempt bond proceeds (4), royalties (5), gross rents (6a, requires both real and personal property amounts), net rental income (6d), net gain or loss on asset sales (7d), gaming gross, direct expenses and net (VIII 9a/9b/9c), net inventory sales (10c) and other revenue (11e).'
             : 'Part I reports membership dues and assessments (3), net gain or loss on asset sales (5c), gross gaming income (I 6a), net inventory sales (7c) and other revenue (8).',
         );
         lines.push(

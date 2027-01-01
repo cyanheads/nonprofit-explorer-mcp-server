@@ -59,7 +59,10 @@ export interface RawFiling {
   grsincgaming?: number | null;
   grsprft?: number | null;
   grsprofitbus?: number | null;
+  grsrents?: number | null;
   grsrevnuefndrsng?: number | null;
+  grsrntsprsnl?: number | null;
+  grsrntsreal?: number | null;
   intrstrvnue?: number | null;
   invstmntinc?: number | null;
   lessdirfndrsng?: number | null;

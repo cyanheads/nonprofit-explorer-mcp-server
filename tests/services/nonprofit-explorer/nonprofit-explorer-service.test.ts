@@ -17,6 +17,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nonprofitGetFilings } from '@/mcp-server/tools/definitions/nonprofit-get-filings.tool.js';
+import { nonprofitGetGrants } from '@/mcp-server/tools/definitions/nonprofit-get-grants.tool.js';
 import { nonprofitGetOrganization } from '@/mcp-server/tools/definitions/nonprofit-get-organization.tool.js';
 import { nonprofitSearchOrganizations } from '@/mcp-server/tools/definitions/nonprofit-search-organizations.tool.js';
 import {
@@ -296,41 +297,43 @@ describe('request lifecycle', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([nonprofitSearchOrganizations, nonprofitGetOrganization, nonprofitGetFilings])(
-    'renders %s deadline classification and recovery on both surfaces',
-    async (definition) => {
-      vi.useFakeTimers();
-      vi.spyOn(Math, 'random').mockReturnValue(1);
-      vi.spyOn(globalThis, 'fetch').mockImplementation(
-        (_url, init) =>
-          new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
-              once: true,
-            });
-          }),
-      );
-      const pending = runToolContract(
-        definition,
-        definition === nonprofitSearchOrganizations ? { query: 'hospital' } : { ein: 530196605 },
-      );
-      await vi.runAllTimersAsync();
-      const result = await pending;
-      expect(result.structuredContent).toMatchObject({
-        error: {
-          code: JsonRpcErrorCode.Timeout,
-          data: {
-            reason: 'retry_deadline_exceeded',
-            deadlineMs: 64_375,
-            retryAttempts: 4,
-            recovery: { hint: 'Wait a moment and retry the request.' },
-          },
+  it.each([
+    nonprofitSearchOrganizations,
+    nonprofitGetOrganization,
+    nonprofitGetFilings,
+    nonprofitGetGrants,
+  ])('renders %s deadline classification and recovery on both surfaces', async (definition) => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        }),
+    );
+    const pending = runToolContract(
+      definition,
+      definition === nonprofitSearchOrganizations ? { query: 'hospital' } : { ein: 530196605 },
+    );
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        data: {
+          reason: 'retry_deadline_exceeded',
+          deadlineMs: 64_375,
+          retryAttempts: 4,
+          recovery: { hint: 'Wait a moment and retry the request.' },
         },
-      });
-      expect(JSON.stringify(result.content)).toContain('retry_deadline_exceeded');
-      expect(JSON.stringify(result.content)).toContain('Wait a moment and retry the request.');
-      expect(vi.getTimerCount()).toBe(0);
-    },
-  );
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('retry_deadline_exceeded');
+    expect(JSON.stringify(result.content)).toContain('Wait a moment and retry the request.');
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it('retains network causes internally and removes forwarding listeners after every failed attempt', async () => {
     vi.useFakeTimers();
@@ -435,6 +438,8 @@ describe('form-specific financial wire data', () => {
                 txexmptbndsproceeds: 0,
                 royaltsinc: 0,
                 netrntlinc: 0,
+                grsrntsreal: 0,
+                grsrntsprsnl: 0,
                 grsrents: 0,
                 netgnls: 0,
                 gnsaleofastothr: 0,
@@ -473,6 +478,7 @@ describe('form-specific financial wire data', () => {
             tax_exempt_bond_investment_income: formtype === 0 ? 0 : null,
             royalties: formtype === 0 ? 0 : null,
             net_rental_income: formtype === 0 ? 0 : null,
+            gross_rents: formtype === 1 ? null : 0,
             net_gain_from_asset_sales: 0,
             gaming_gross: formtype === 2 ? null : 0,
             gaming_direct_expenses: formtype === 0 ? 0 : null,
@@ -495,6 +501,9 @@ describe('form-specific financial wire data', () => {
       expect(text).toContain('**Net Gain from Asset Sales:** $0');
       expect(text).toContain('**Net Inventory Sales:** $0');
       expect(text).toContain('**Other Revenue:** $0');
+      expect(text).toContain(
+        formtype === 1 ? '**Gross Rents:** Not applicable for 990-EZ' : '**Gross Rents:** $0',
+      );
       expect(text).toContain(
         formtype === 0
           ? '**Net Rental Income:** $0'
@@ -593,6 +602,7 @@ describe('form-specific financial wire data', () => {
           contributions_and_grants: 17,
           program_service_revenue: null,
           investment_income: 5,
+          gross_rents: 739314,
           net_rental_income: null,
           net_gain_from_asset_sales: 309983743,
           net_inventory_sales: 11389033,
@@ -632,7 +642,8 @@ describe('form-specific financial wire data', () => {
     expect(text).toContain('**Net Gain from Asset Sales:** $309,983,743');
     expect(text).toContain('**Net Inventory Sales:** $11,389,033');
     expect(text).toContain('**Other Revenue:** $103,539,584');
-    expect(text).not.toContain('739,314');
+    expect(text).toContain('**Gross Rents:** $739,314');
+    expect(text).not.toContain('**Net Rental Income:** $739,314');
     expect(text).toContain('**Net Gain from Asset Sales:** $-19');
     expect(text).toContain('**Gaming Gross:** $6,593');
     expect(text).toContain('**Net Inventory Sales:** $4,348');
@@ -760,7 +771,8 @@ describe('form-specific financial wire data', () => {
     expect(text).toContain('**Net Gain from Asset Sales:** Not extracted');
     expect(text).toContain('**Net Rental Income:** Not extracted');
     expect(text).toContain('**Other Salaries & Wages:** Not extracted');
-    expect(text).not.toContain('1,043,819');
+    expect(text).toContain('**Gross Rents:** $1,043,819');
+    expect(text).not.toContain('**Net Rental Income:** $1,043,819');
   });
 
   it.each([
@@ -796,6 +808,22 @@ describe('form-specific financial wire data', () => {
 });
 
 describe('NonprofitExplorerService.search — state filter', () => {
+  it.each([{}, { state: '' }, { state: ' \t\n' }])('omits blank filters with %j', async (input) => {
+    http.route({ match: SEARCH_URL, respond: () => Response.json(populatedPage) });
+    // A form submits raw strings before the framework drops blank optional enum values.
+    const fields: Record<string, string> = { ntee_category: '', subsection_code: '' };
+    const result = await runToolContract(nonprofitSearchOrganizations, {
+      ...fields,
+      ...input,
+      query: 'hospital',
+    });
+    expect(result.structuredContent).toMatchObject({
+      active_filters: { state: null, ntee_category: null, subsection_code: null },
+    });
+    expect(JSON.stringify(result.content)).toContain('state=Not applied');
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('state[id]')).toBeNull();
+  });
+
   it.each([
     ['A', '1'],
     ['B', '2'],
@@ -915,7 +943,7 @@ describe('NonprofitExplorerService.search — state filter', () => {
     expect(new URL(http.calls[0]!.request.url).searchParams.get('state[id]')).toBe(code);
   });
 
-  it.each(['Atlantis', '', 'Washington DC', 'constructor'])(
+  it.each(['Atlantis', ' XX ', 'Washington DC', 'constructor'])(
     'rejects unknown state %s with recovery before fetching',
     async (state) => {
       const result = await runToolContract(nonprofitSearchOrganizations, { query: '', state });
@@ -1092,6 +1120,25 @@ describe('NonprofitExplorerService.search — state filter', () => {
     expect(params.get('ntee[id]')).toBe('4');
     expect(params.get('c_code[id]')).toBe('3');
     expect(params.get('state[id]')).toBeNull();
+  });
+
+  it('keeps an empty query and selected filters when state is blank', async () => {
+    http.route({ match: SEARCH_URL, respond: () => Response.json(populatedPage) });
+    const result = await runToolContract(nonprofitSearchOrganizations, {
+      query: '',
+      state: ' ',
+      ntee_category: 'E210',
+      subsection_code: '3',
+    });
+    expect(result.structuredContent).toMatchObject({
+      active_filters: { query: '', state: null, ntee_category: '4', subsection_code: '3' },
+    });
+    expect(JSON.stringify(result.content)).toContain('state=Not applied, ntee=4, 501(c)=3');
+    const params = new URL(http.calls[0]!.request.url).searchParams;
+    expect(params.has('q')).toBe(false);
+    expect(params.has('state[id]')).toBe(false);
+    expect(params.get('ntee[id]')).toBe('4');
+    expect(params.get('c_code[id]')).toBe('3');
   });
 });
 

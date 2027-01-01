@@ -43,7 +43,7 @@ export const nonprofitSearchOrganizations = tool('nonprofit_search_organizations
       .string()
       .optional()
       .describe(
-        'US state or territory name (e.g., "Washington", "Puerto Rico") or two-letter state, territory, or military postal code. Trimmed and case-insensitive; normalized to a postal code before filtering. Unrecognized values are rejected. Restricts results to headquarters in that state. "ZZ" accepts foreign addresses, though no organization in the index currently carries it.',
+        'US state or territory name (e.g., "Washington", "Puerto Rico") or two-letter state, territory, or military postal code. Trimmed and case-insensitive. Blank values leave the filter unset. Recognized values filter headquarters by postal code. Unrecognized values are rejected. "ZZ" accepts foreign addresses, though no organization in the index currently carries it.',
       ),
     ntee_category: z
       .string()
@@ -204,7 +204,7 @@ export const nonprofitSearchOrganizations = tool('nonprofit_search_organizations
     {
       reason: 'invalid_state',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The state filter is not a recognized state or territory name, postal code, military postal code, or ZZ for foreign entities',
+      when: 'A nonblank state filter is not a recognized state or territory name, postal code, military postal code, or ZZ for foreign entities',
       recovery:
         'Pass a state or territory name such as Washington or Puerto Rico, or a postal code such as WA, NY, or PR; use ZZ for foreign-address organizations, or omit state to search nationally.',
     },
@@ -235,8 +235,9 @@ export const nonprofitSearchOrganizations = tool('nonprofit_search_organizations
      * a plausible-looking national answer labelled as state-filtered.
      */
     let state: string | undefined;
-    if (input.state !== undefined) {
-      const normalized = normalizeStateCode(input.state);
+    const requestedState = input.state?.trim();
+    if (requestedState) {
+      const normalized = normalizeStateCode(requestedState);
       if (normalized === null) {
         throw ctx.fail(
           'invalid_state',

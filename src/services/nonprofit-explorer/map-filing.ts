@@ -59,6 +59,11 @@ function pfNetAssetSaleGain(filing: RawFiling): number | null {
   return null;
 }
 
+/** A partial extract cannot establish the combined amount, even when one line is zero. */
+function sumBoth(a: number | null | undefined, b: number | null | undefined): number | null {
+  return a != null && b != null ? a + b : null;
+}
+
 /** Preserve the historical 990 display fallback without using it to select additional lines. */
 export function mapFiling(f: RawFiling) {
   const form = formTypeLabel(f.formtype);
@@ -84,12 +89,11 @@ export function mapFiling(f: RawFiling) {
     contributions_and_grants: (pf ? f.grscontrgifts : ez ? f.totcntrbs : f.totcntrbgfts) ?? null,
     program_service_revenue: (pf ? null : ez ? f.prgmservrev : f.totprgmrevnue) ?? null,
     investment_income: pf
-      ? f.intrstrvnue != null && f.dividndsamt != null
-        ? f.intrstrvnue + f.dividndsamt
-        : null
+      ? sumBoth(f.intrstrvnue, f.dividndsamt)
       : ((ez ? f.othrinvstinc : f.invstmntinc) ?? null),
     tax_exempt_bond_investment_income: full ? (f.txexmptbndsproceeds ?? null) : null,
     royalties: full ? (f.royaltsinc ?? null) : null,
+    gross_rents: full ? sumBoth(f.grsrntsreal, f.grsrntsprsnl) : pf ? (f.grsrents ?? null) : null,
     net_rental_income: full ? (f.netrntlinc ?? null) : null,
     net_gain_from_asset_sales:
       (full ? f.netgnls : ez ? f.gnsaleofastothr : pf ? pfNetAssetSaleGain(f) : null) ?? null,
