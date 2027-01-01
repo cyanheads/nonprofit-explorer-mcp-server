@@ -162,10 +162,14 @@ src/
       nonprofit-explorer-service.ts     # ProPublica API client (init/accessor pattern)
       types.ts                          # Domain types (RawOrg, RawFiling, etc.)
     irs-efile/
+      compensation-row.ts               # Form-specific roles, hours and compensation
       deflate64.ts                      # Pure-TS Deflate64 decoder + IEEE CRC-32 + decompression cap
+      grant-row.ts                      # Grant and grouped assistance tables
       irs-efile-service.ts              # IRS Form 990 XML service with three-tier BoundedCache
-      types.ts                          # E-file return, officer, grant, and ZIP archive types
-      xml-parser.ts                     # Linear-time scoped IRS 990/990-EZ/990-PF XML parser
+      member-load-budget.ts             # Byte reservations for concurrent member reads
+      types.ts                          # E-file return, compensation, grant and ZIP archive types
+      xml-fields.ts                     # Shared scalar parsing and business names
+      xml-parser.ts                     # Scoped UTF-8 IRS 990/990-EZ/990-PF XML parser
       zip-range-reader.ts               # HTTP byte-range ZIP32/ZIP64 EOCD & Central Directory search
   mcp-server/
     tools/

@@ -4,7 +4,7 @@ description: Use with nonprofit_* tools for nonprofit diligence, financial trend
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -23,9 +23,9 @@ For a name-only request, obtain the EIN from nonprofit_search_organizations. Mat
 4. Before concluding that an organization has no filing history, check both extracted and PDF-only records and whether the response was narrowed to a year window. An empty selected window says nothing about other years. Even an entirely empty history establishes only that this dataset holds no return, not noncompliance or a reason for absence.
 5. Use decoded BMF filing requirements to contextualize missing history without treating them as proof of why a return is absent. A group exemption number or subordinate affiliation alone does not prove inclusion in a group return. Do not infer Form 990-N solely from missing filings.
 6. Before reporting a program-spending ratio, obtain the actual functional allocation. Subtracting officer compensation, other wages, payroll taxes, or professional fundraising fees from total expenses cannot reconstruct program spending. In `nonprofit_get_filings`, `program_expense_ratio` remains null across historical extracts. For the newest e-filed Form 990, pass `include_return_detail: true` to `nonprofit_get_organization` to obtain `newest_efile.functional_expenses` and `program_expense_ratio`; Form 990-EZ and Form 990-PF carry no functional split, and earlier Form 990 years still require Part IX of that period’s return.
-7. For individual officer pay on the newest e-filed return, pass `include_return_detail: true` to `nonprofit_get_organization` (`newest_efile.people`, covering Form 990 Part VII, Form 990-EZ, and Form 990-PF; `pay_from_related` is null on 990-EZ and 990-PF). For earlier years or Schedule J detail, use the source return for the requested period. The historical 990-EZ extract in `nonprofit_get_filings` omits compensation.
+7. For compensation, request `include_return_detail: true` and use `newest_efile.people`. Check `roles` before calling someone an officer or board member. A job title alone cannot establish either. Compare pay with hours at the same organization, including `hours_per_week_related` for related pay. On 990-EZ and 990-PF the separate highest-paid table identifies employees, but other roles, related hours and `pay_from_related` are unknown. Check the original return for earlier years or Schedule J detail. The historical 990-EZ extract omits compensation.
 8. For name and city, require both terms, for example `+opera +seattle`. State filters describe headquarters. Feeding a full NTEE code into a peer search selects its entire major group. Check the returned full code and foundation type for each peer and resolve any search-ceiling notice before claiming completeness.
-9. For grantmaking, call `nonprofit_get_grants` (newest Form 990 Schedule I Part II domestic organizations or Form 990-PF Part XIV grants paid during the year). Compare `itemized_amount` against `reported_amount` and check `domestic_individual_grants_reported` and `foreign_grants_reported` on Form 990 before treating `grants` as complete — Schedule F foreign recipient tables, 990-PF future-approved grants, and earlier return years are outside `grants`, and Form 990-EZ has no grant schedule.
+9. For grants made, check the newest filing's form and period. On Form 990, compare `itemized_amount` with `reported_amount` for domestic organizations only (Schedule I Part II). Compare domestic individual assistance separately with Part IX line 2, and both foreign tables with line 3. On 990-PF compare paid grants only, excluding future approvals. On 990-EZ check line 10 and look in Schedule O for possible recipients. Earlier years require the source filing.
 
 ## Workflows
 
@@ -37,10 +37,20 @@ Resolve the intended entity, then use `nonprofit_get_organization` to separate I
 
 Select the requested fiscal-year interval across both filing collections. Compare the unfiltered counts and year spans before interpreting an empty interval. A year between the endpoints can still have no return. Label financial comparisons with the period and form.
 
+Read `gross_rents` separately from net rent. Form 990 combines real and personal property rents only when both components are known. Form 990-PF reports gross rents on Part I line 5a. Do not add gross and net rent together.
+
 For 990-PF, `investment_income` covers savings interest plus dividends and securities interest, excluding capital gains, rents, and net investment income. Do not treat it as total investment performance or interchange it with `net_investment_income`. `net_gain_from_asset_sales` (Part I 6a), `net_inventory_sales` (10c), and `other_revenue` (11) map from ProPublica’s 990-PF extract, while `net_rental_income` (5b, distinct from gross rents) and `other_salaries_and_wages` (14) remain unextracted (`null`) rather than inapplicable. Keep grants per books, cash-basis charitable disbursements, the required distributable amount and fair-market-value assets distinct. Check the return for qualifying distributions before assessing payout compliance. Read the prior-years flag separately from the current year’s undistributed income.
 
 ### Fundraising and compensation research
 
 Keep professional fundraising fees distinct from total fundraising expense. Form 990 separates gaming and fundraising events. Form 990-EZ separates gross receipts but combines direct expenses and net income. Count the combined net once when comparing revenue. It cannot establish either activity’s net on its own. Preserve negative net amounts as reported.
 
-For compensation, use the form-specific source and note returned with the historical amount in `nonprofit_get_filings`, or pass `include_return_detail: true` to `nonprofit_get_organization` for named officers on the newest e-filed return (990/990-EZ/990-PF). Check earlier returns and Schedule J directly when historical or supplemental detail is required. ProPublica’s `pct_compnsatncurrofcr` cannot establish a governance ratio.
+For compensation, use the form-specific source and note returned with the historical amount in `nonprofit_get_filings`, or pass `include_return_detail: true` to `nonprofit_get_organization` for individual compensation on the newest e-filed return (990/990-EZ/990-PF). Check earlier returns and Schedule J directly when historical or supplemental detail is required. ProPublica’s `pct_compnsatncurrofcr` cannot establish a governance ratio.
+
+### Tracing grants
+
+Start without a recipient filter when researching assistance abroad or to individuals. A filter on a name misses rows that report a region or a type of assistance without naming recipients. One row can cover many people. Read `source` and `recipient_count` before reporting a count.
+
+On Form 990, separate cash from non-cash assistance and use the stated valuation method. On 990-PF, report `amount` as the grant value. A property donation can appear there even when `noncash_amount` is null. Check the purpose and source filing before describing a grant as cash.
+
+Follow `next_offset` with the same filters until it is null. Restart if the filing ID changes. Check notices before calling the list complete. If a filing exceeds the server's size limits, follow the ProPublica link to inspect it directly.

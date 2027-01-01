@@ -1,6 +1,6 @@
 # nonprofit-explorer-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 08:45:17
+Generated on: 2027-01-01 06:26:59
 
 ```text
 nonprofit-explorer-mcp-server/
@@ -163,9 +163,13 @@ nonprofit-explorer-mcp-server/
 │   │       └── ein-input.ts
 │   ├── services/
 │   │   ├── irs-efile/
+│   │   │   ├── compensation-row.ts
 │   │   │   ├── deflate64.ts
+│   │   │   ├── grant-row.ts
 │   │   │   ├── irs-efile-service.ts
+│   │   │   ├── member-load-budget.ts
 │   │   │   ├── types.ts
+│   │   │   ├── xml-fields.ts
 │   │   │   ├── xml-parser.ts
 │   │   │   └── zip-range-reader.ts
 │   │   └── nonprofit-explorer/

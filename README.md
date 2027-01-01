@@ -29,23 +29,23 @@
 
 ## Overview
 
-IRS Form 990 data for 1.8M+ tax-exempt organizations via the ProPublica Nonprofit Explorer API and direct IRS Form 990 XML e-file returns. Search by name, inspect BMF currency and newest e-file officer pay / functional expenses, pull multi-year filing history, and list itemized grants.
+IRS Form 990 data for 1.8M+ tax-exempt organizations via the ProPublica Nonprofit Explorer API and direct IRS Form 990 XML e-file returns. Search by name, inspect BMF currency and newest e-file compensation and functional expenses, pull multi-year filing history, and list itemized grants.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
 | `nonprofit_search_organizations` | Search 1.8M+ IRS-recognized tax-exempt organizations by name, keyword, city, or phrase with optional state, NTEE sector, and 501(c) filters |
-| `nonprofit_get_organization` | Full profile by EIN: legal identity, IRS classification and BMF currency, filing requirements, newest-return metadata, latest extracted snapshot, and optional newest e-file functional expenses and named officer pay |
+| `nonprofit_get_organization` | Full profile by EIN: legal identity, IRS classification and BMF currency, filing requirements, newest-return metadata, latest extracted snapshot, and optional newest e-file functional expenses and compensation, roles and hours |
 | `nonprofit_get_filings` | Form 990 history by EIN, optionally filtered by fiscal year: financials, fundraising figures, executive compensation, and source PDF links |
-| `nonprofit_get_grants` | Itemized grants from the newest IRS Form 990 (Schedule I Part II) or 990-PF (Part XIV) e-file XML return, sorted by amount with recipient/purpose filters and pagination |
+| `nonprofit_get_grants` | Grants and grouped assistance from the newest 990 or 990-PF, or the 990-EZ grant total |
 
 ## Capability reference
 
 ### `nonprofit_search_organizations` <sub>tool</sub>
 
 - For a name and city, require each term (`+opera +seattle`). For a statewide phrase search, combine `"food bank"` (including the quotes) with `state: "WA"`. A leading minus excludes a term.
-- Filter by state or territory name or postal code (including military codes and `ZZ` for foreign entities), NTEE sector, and 501(c) subsection. `ntee_category` accepts groups `1`–`10`, major letters, and full codes such as `K31`. All three forms select a major group. For narrower peers, compare each result’s `ntee_code`. `active_filters` shows the upstream codes used. Subsection `3` includes both public charities and private foundations. Use the profile’s `foundation_type` to distinguish them.
+- Filter by state or territory name or postal code (including military codes and `ZZ` for foreign entities), NTEE sector, and 501(c) subsection. An empty or whitespace-only `state` leaves the search unrestricted by location. An unrecognized nonblank state returns `invalid_state`. `ntee_category` accepts groups `1`–`10`, major letters, and full codes such as `K31`. All three forms select a major group. For narrower peers, compare each result’s `ntee_code`. `active_filters` shows the upstream codes used. Subsection `3` includes both public charities and private foundations. Use the profile’s `foundation_type` to distinguish them.
 - `sub_name` is the upstream legal name with an optional secondary line; it can repeat `name` or be null
 - Paginated at 25 per page (`page`, zero-indexed); `num_pages`, `per_page`, and `page_offset` track position
 - API caps total results at 10,000 — `total_results === 10000` means the actual count may be higher, and a page whose offset reaches that ceiling is refused (`pagination_ceiling`)
@@ -59,7 +59,8 @@ IRS Form 990 data for 1.8M+ tax-exempt organizations via the ProPublica Nonprofi
 - All three EIN lookups (`nonprofit_get_organization`, `nonprofit_get_filings`, and `nonprofit_get_grants`) accept an integer (`530196605`) or a nine-digit string (`"530196605"`, `"53-0196605"` or `"53 0196605"`). Strings can have surrounding whitespace and one hyphen or whitespace character after the first two digits. Use `nonprofit_search_organizations` first if you only have a name.
 - Returns legal identity, address, NTEE code, 501(c) type, and IRS ruling date
 - IRS Business Master File standing: deductibility (including the deductible-by-treaty case), exemption status, and public-charity vs. private-foundation classification — each decoded from its IRS code with the raw code retained — plus BMF currency (`bmf_data_source`, `bmf_date`, `in_current_bmf`). When `in_current_bmf` is `false` (`pre_*`), both surfaces warn that the organization left the BMF before `bmf_date` and its codes are last known values to verify against IRS records (leaving the BMF does not prove revocation); non-BMF backfills (`xml_backfill`) leave `bmf_date` and `in_current_bmf` null
-- Opt-in `include_return_detail: true` (default `false`) fetches the single newest IRS Form 990 / 990-EZ / 990-PF XML e-file for `latest_object_id` over HTTP byte ranges (cached in-process by `object_id`) and returns `newest_efile`: Form 990 `functional_expenses` and `program_expense_ratio` (null on 990-EZ and 990-PF), and named officer/director/trustee compensation (`people`, with `pay_from_related` null on 990-EZ and 990-PF and officer addresses omitted). Default calls make zero IRS XML requests and omit `newest_efile`; if the e-file is missing or unreadable, `newest_efile` is `null` with a notice while keeping the profile
+- Set `include_return_detail: true` to read the newest IRS XML filing for `latest_object_id`. Form 990 provides `functional_expenses` and `program_expense_ratio` when reported. Both are null for 990-EZ and 990-PF. By default the tool makes no IRS XML request and omits `newest_efile`. Missing or unreadable filings leave the profile intact with `newest_efile: null` and a notice.
+- `newest_efile.people` includes officer and employee compensation. Form 990 reports checked `roles` and separates `hours_per_week_related` from hours at the filer. On 990-EZ and 990-PF, the separate highest-paid employee table identifies those employees. Other roles, related hours and `pay_from_related` stay null on those forms. Addresses and contractor tables are excluded.
 - `latest_filing` is the latest extracted financial snapshot: revenue, expenses, assets, liabilities, net assets, and source PDF link. `latest_return` separately identifies the newest return across extracted and PDF-only histories; a newer return need not have extracted figures
 - `latest_object_id` and `latest_full_text_url` identify the newest rendered e-file when available. Read the reporting period in the viewer before using it for a historical question.
 - BMF amounts use `bmf_tax_period`. `income_amount` is the IRS computed gross-receipts measure. The BMF period and ruling date identify months, with day `01` as a placeholder.
@@ -72,7 +73,8 @@ IRS Form 990 data for 1.8M+ tax-exempt organizations via the ProPublica Nonprofi
 ### `nonprofit_get_filings` <sub>tool</sub>
 
 - Extracted filings appear newest first by full tax period. Each row includes revenue, expenses, assets, liabilities, net assets, a form-specific revenue breakdown and the source PDF link when available.
-- Form 990, 990-EZ, and 990-PF report net asset-sale gains or losses (`netgnls` / `gnsaleofastothr` / `totexcapgn` & `totexcapls`), net inventory sales (`netincsales` / `grsprft` / `grsprofitbus`), and other revenue (`miscrevtot11e` / `othrevnue` / `otherincamt`) alongside contributions and investment income. Form 990 and 990-EZ report program service revenue and gross gaming receipts; Form 990 separates tax-exempt bond investment income, royalties, net rent, gaming expenses and gaming net; Form 990-EZ separately reports dues and assessments. On 990-PF, `net_rental_income` (Part I 5b, distinct from gross rents) and `other_salaries_and_wages` (Part I 14) remain unextracted (`null`) rather than inapplicable. Missing amounts stay null.
+- Form 990, 990-EZ, and 990-PF report net asset-sale gains or losses (`netgnls` / `gnsaleofastothr` / `totexcapgn` & `totexcapls`), net inventory sales (`netincsales` / `grsprft` / `grsprofitbus`), and other revenue (`miscrevtot11e` / `othrevnue` / `otherincamt`) alongside contributions and investment income. Form 990 and 990-EZ report program service revenue and gross gaming receipts; Form 990 separates tax-exempt bond investment income, royalties, net rent, gaming expenses and gaming net; Form 990-EZ separately reports dues and assessments.
+- `gross_rents` uses Form 990 Part VIII line 6a (real and personal property, both required) or Form 990-PF Part I line 5a column (a). Form 990-EZ has no separate gross rent line. On 990-PF, `net_rental_income` (Part I 5b, distinct from gross rents) and `other_salaries_and_wages` (Part I 14) remain unextracted (`null`) rather than inapplicable. Missing amounts stay null.
 - Optional inclusive `from_year` and `to_year` take four-digit fiscal years. Omit either end for an open interval. `years_with_data` and `years_pdf_only` give the earliest and latest known years across each complete collection, even when the selected window is empty. Counts also cover the full history.
 - Financial fields follow each return's form type. For 990-PF, investment income is savings interest plus dividends and securities interest (Part I column (a), lines 3–4); both components must be extracted. It excludes capital gains, rents, and net investment income
 - 990-PF filings distinguish `grants_paid` per books, cash-basis `charitable_disbursements`, `minimum_investment_return` and the required `distributable_amount`. The current year’s `undistributed_income` is a dollar amount. `prior_years_undistributed_income` is a yes/no flag that stays null if unknown. The extract also includes `fair_market_value_assets` and `net_investment_income`. These figures alone cannot establish payout compliance.
@@ -87,11 +89,22 @@ IRS Form 990 data for 1.8M+ tax-exempt organizations via the ProPublica Nonprofi
 
 ### `nonprofit_get_grants` <sub>tool</sub>
 
-- Lists itemized grants from an organization's newest e-filed IRS Form 990 (Schedule I Part II `RecipientTable`, domestic organizations) or Form 990-PF (Part XIV `GrantOrContributionPdDurYrGrp`, grants paid during the year), sharing the in-process IRS e-file cache with `nonprofit_get_organization({ include_return_detail: true })`
-- Sorts grants deterministically by total grant amount descending (XML order tie-breaker) with optional case-insensitive `recipient` and `purpose` substring filters (blank/whitespace treated as omitted) and `offset` / `limit` pagination (`limit` defaults to 50; values above 200 clamp to 200 with a notice)
-- Returns `itemized_amount` beside `reported_amount` (Form 990 Part IX line 1; Form 990-PF Part XIV line 3a) plus Form 990 `domestic_individual_grants_reported` (Part IX line 2) and `foreign_grants_reported` (Part IX line 3 / Schedule F), with notices when itemized and reported totals differ or excluded Part IX totals are nonzero
-- Omits street addresses and postal codes on all rows, and omits `city`, `state`, and `country` on individual Form 990-PF rows; excludes 990-PF future-approved grants, Form 990 Schedule F foreign tables, earlier years, and reverse donor lookups
-- Form 990-EZ returns and organizations with no newest e-file succeed with `grants: []` and an explanatory notice; unknown EINs fail with `not_found`, and transient ProPublica or IRS archive errors fail with retryable `upstream_error` or `timeout`
+Reads the newest IRS XML filing and shares the parsed return with `nonprofit_get_organization`. Each page checks ProPublica for the latest filing ID. Keep the same filters and follow `next_offset` until it is null. If `object_id` changes, restart from the first page.
+
+| Source | What a row represents | Reported total |
+|---|---|---|
+| 990 Schedule I Part II | Domestic organization or government | Part IX line 1 (`reported_amount`) |
+| 990 Schedule I Part III | Assistance to domestic individuals, grouped by type | Part IX line 2 (`domestic_individual_grants_reported`) |
+| 990 Schedule F Parts II and III | Foreign organization grant or grouped assistance to individuals, with region when supplied | Part IX line 3 (`foreign_grants_reported`) |
+| 990-PF | Grant paid during the year, excluding future approvals | Part XIV (formerly XV) line 3a (`reported_amount`) |
+| 990-EZ | No itemized schedule. Check Schedule O for possible recipient detail. | Part I line 10 (`reported_amount`) |
+
+- `source` identifies the table. A row can cover multiple recipients. `recipient_count` stays null when missing. Schedule I Part II can report an EIN even for a government recipient.
+- Form 990 rows sort by cash (`amount`) plus `noncash_amount`. Non-cash assistance can include a description and valuation method. On 990-PF, `amount` is the reported grant value and determines the sort order. It can include property, with no separate non-cash amount.
+- On Form 990, `itemized_amount` covers only Schedule I Part II. On 990-PF it covers all paid rows. Check the notice for incomplete amounts and differences from the reported totals. These comparisons use the full return before filtering.
+- Rows sort from largest to smallest, keeping XML order for ties. `recipient` searches actual names and `purpose` includes assistance types. Both use case-insensitive substring matching and ignore blanks. `offset` starts at zero. `limit` defaults to 50 and clamps to 3,000 with a notice.
+- Reported city, state or province, and country are available for named recipients, including individuals on 990-PF. Street addresses and postal codes are excluded. The tool does not search earlier filings or look up donors by grantee.
+- A missing e-file or a 990-EZ returns `grants: []` and a notice. Unknown EINs return `not_found`. For `efile_too_large`, open the linked filing on ProPublica. Transient failures can return `upstream_error` or `timeout`.
 
 ## Features
 

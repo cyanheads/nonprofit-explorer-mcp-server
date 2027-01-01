@@ -7,9 +7,9 @@
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
 | `nonprofit_search_organizations` | Search 1.8M+ tax-exempt orgs by name/keyword with optional state, NTEE sector, and 501(c) type filters. Returns EINs for use with other tools. | `query`, `state`, `ntee_category`, `subsection_code`, `page` | `readOnlyHint: true` |
-| `nonprofit_get_organization` | Profile by EIN: legal identity, IRS classification and BMF currency, filing requirements, newest-return metadata, latest extracted snapshot, and opt-in newest e-file functional expenses and named officer pay. | `ein`, `include_return_detail` | `readOnlyHint: true, idempotentHint: true` |
+| `nonprofit_get_organization` | Profile by EIN: legal identity, IRS classification and BMF currency, filing requirements, newest-return metadata, latest extracted snapshot, and opt-in newest e-file functional expenses and compensation, roles and hours. | `ein`, `include_return_detail` | `readOnlyHint: true, idempotentHint: true` |
 | `nonprofit_get_filings` | Form 990 history with financials, fundraising figures, executive compensation, and source PDF links. | `ein`, `from_year`, `to_year` | `readOnlyHint: true, idempotentHint: true` |
-| `nonprofit_get_grants` | Itemized grants from the newest IRS Form 990 (Schedule I Part II) or 990-PF (Part XIV) e-file XML return, sorted by amount with filters and pagination. | `ein`, `recipient`, `purpose`, `limit`, `offset` | `readOnlyHint: true, idempotentHint: true` |
+| `nonprofit_get_grants` | Grants and grouped assistance from the newest Form 990 or 990-PF, or the 990-EZ grant total. | `ein`, `recipient`, `purpose`, `limit`, `offset` | `readOnlyHint: true, idempotentHint: true` |
 
 ### Resources
 
@@ -52,6 +52,8 @@ The profile and filing history link to source PDFs where available. Figures come
 | `irs-efile-service` | IRS Form 990 XML e-file downloads (`apps.irs.gov`) via HTTP byte ranges + three-tier `BoundedCache` | `nonprofit_get_organization` (`include_return_detail: true`), `nonprofit_get_grants` |
 
 Two services: all four tools share `nonprofit-explorer-service`'s single HTTP client and retry boundary, while `nonprofit_get_organization` (`include_return_detail: true`) and `nonprofit_get_grants` also share `irs-efile-service`'s byte-range ZIP reader and three-tier `BoundedCache`. No auth state to manage.
+
+The parsed-return cache holds up to 320 MiB by estimated size, at most 192 MiB per entry. A separate 300 MiB budget covers concurrent member reads through parsing. Each reservation uses the larger of the compressed and uncompressed sizes. Admission follows arrival order so a large filing cannot starve. The 33 MiB compressed limit bounds downloads independently of the 300 MiB XML limit. Both checks precede member download. An oversized return gives grants callers a non-retryable `efile_too_large` and profile callers a notice. Both point to the filing.
 
 **Service methods:**
 - `search(params)` → raw search response
@@ -110,10 +112,7 @@ z.object({
     'Empty string returns all orgs within the active filters.'
   ),
   state: z.string().optional().describe(
-    'US state or territory name, or state, territory, or military postal code (e.g., "Washington", "WA", "PR"). ' +
-    'Use "ZZ" for foreign entities. Case-insensitive — normalized to uppercase before filtering. ' +
-    'A code outside that set is rejected rather than silently returning national results. ' +
-    'Restricts results to orgs headquartered in that state.'
+    'US state or territory name or postal code, including military codes and ZZ for foreign entities. Blank leaves the filter unset. Nonblank values are normalized to a postal code or rejected. Filters headquarters.'
   ),
   ntee_category: z.string().regex(/^(?:10|[1-9]|[A-Za-z](?:[0-9][A-Za-z0-9]{1,2})?)$/).optional(),
   subsection_code: z.enum([
@@ -184,7 +183,7 @@ errors: [
   {
     reason: 'invalid_state',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'The state filter is not a recognized state or territory name, postal code, military postal code, or ZZ for foreign entities',
+    when: 'A nonblank state filter is not a recognized state or territory name, postal code, military postal code, or ZZ for foreign entities',
     recovery: 'Pass a state or territory name such as Washington or Puerto Rico, or a postal code such as WA, NY, or PR; use ZZ for foreign-address organizations, or omit state to search nationally.',
   },
   {
@@ -210,7 +209,7 @@ errors: [
 
 ### `nonprofit_get_organization`
 
-**Purpose:** Full profile by EIN: legal identity, IRS classification and filing requirements, newest-return metadata, and the latest extracted financial snapshot. Requires an EIN — use `nonprofit_search_organizations` first if you only have a name.
+**Purpose:** Full profile by EIN: legal identity, IRS classification and filing requirements, newest-return metadata, the latest extracted financial snapshot, and optional functional expenses and compensation from the newest e-file. Requires an EIN — use `nonprofit_search_organizations` first if you only have a name.
 
 **Upstream call:** `GET /organizations/{ein}.json`
 
@@ -286,7 +285,9 @@ z.object({
     people: Array<{
       name: string;
       title: string | null;
+      roles: string[] | null;          // Checked 990 Part VII A positions or an explicit highest-paid employee table
       hours_per_week: number | null;
+      hours_per_week_related: number | null; // Form 990 only, independent of related pay
       pay_from_organization: number | null;
       pay_from_related: number | null;    // Form 990 only; null on 990-EZ and 990-PF
       other_compensation: number | null;
@@ -298,6 +299,8 @@ z.object({
   propublica_url: string;         // Constructed link: https://projects.propublica.org/nonprofits/organizations/{ein}
 }
 ```
+
+Use the checkboxes in Form 990 Part VII A, never the title, to identify roles. A director in a job title need not serve on the board. The separate `CompensationHighestPaidEmplGrp` on 990-EZ and 990-PF identifies highest-paid employees without assigning a role to the other rows. Keep each table's hours and benefits columns distinct. Addresses and independent contractors stay out of `people`.
 
 **Error contract:**
 
@@ -371,6 +374,7 @@ z.object({
     investment_income: number | null;         // invstmntinc (990), othrinvstinc (990-EZ), intrstrvnue + dividndsamt (990-PF, both required)
     tax_exempt_bond_investment_income: number | null; // 990 txexmptbndsproceeds, VIII 4
     royalties: number | null;                // 990 royaltsinc, VIII 5
+    gross_rents: number | null;             // 990 VIII 6a grsrntsreal + grsrntsprsnl (both required) or PF I 5a grsrents
     net_rental_income: number | null;        // 990 netrntlinc VIII 6d; unextracted on 990-PF (Part I 5b; distinct from gross grsrents); inapplicable to 990-EZ
     net_gain_from_asset_sales: number | null; // 990 netgnls VIII 7d, EZ gnsaleofastothr I 5c, PF totexcapgn/totexcapls I 6a col (a)
     gaming_gross: number | null;             // grsincgaming, 990 VIII 9a or EZ I 6a
@@ -479,13 +483,21 @@ Both `field_name` and a plain-English `note` are included in the output so downs
 
 ### `nonprofit_get_grants`
 
-**Purpose:** List itemized grants from an organization's newest IRS Form 990 (Schedule I Part II `RecipientTable`, domestic organizations) or Form 990-PF (Part XIV `GrantOrContributionPdDurYrGrp`, grants paid during the year) e-filed XML return, sorted by total grant amount descending with optional case-insensitive `recipient`/`purpose` substring filters and pagination.
+Each call resolves `latest_object_id` with ProPublica. While that return is cached, subsequent pages and profile detail need no new IRS requests. The cache key is the object ID because an EIN can acquire a new filing between calls.
 
-**Upstream calls:** `GET /organizations/{ein}.json` (ProPublica, for `latest_object_id`) + HTTP byte-range reads against IRS Form 990 XML archives via shared `irs-efile-service` (`BoundedCache` keyed by `object_id`, so follow-up pages and calls after `nonprofit_get_organization({ include_return_detail: true })` incur zero IRS HTTP requests).
+| Form | Rows | Reconciliation |
+|---|---|---|
+| 990 | Domestic organizations and governments on Schedule I Part II | Compare `itemized_amount` for these rows alone to Part IX line 1. |
+| 990 | Domestic individuals on Schedule I Part III | Compare grouped assistance to Part IX line 2. |
+| 990 | Foreign assistance on Schedule F Parts II and III | Compare the combined amount to Part IX line 3. |
+| 990-PF | `GrantOrContributionPdDurYrGrp` | Compare paid grants to line 3a (Part XIV, formerly XV). Exclude future approvals. |
+| 990-EZ | None | Read `GrantsAndSimilarAmountsPaidAmt` (Part I line 10) as `reported_amount`. Schedule O is narrative and may name recipients. |
 
-**Input schema:** `ein: einInput`, optional `recipient` / `purpose` strings (blank/whitespace treated as omitted), `limit` integer `>= 1` default `50` (values above `200` clamp to `200` with a notice; no `.max()`), `offset` integer `>= 0` default `0`.
+Each row identifies its `source`. Individual assistance tables map the assistance type to `purpose` and carry `recipient_count` when available. A group is one row regardless of headcount. Preserve `region`, `noncash_description` and `noncash_valuation` where reported. A row missing both amounts makes its table's sum unknown. Compare totals before filtering.
 
-**Privacy & scope:** Street addresses and postal codes are never extracted; individual Form 990-PF rows (`RecipientPersonNm` without `RecipientBusinessName`) also leave `city`, `state`, and `country` null. Excludes Form 990 Schedule F foreign recipient tables (surfaced as `foreign_grants_reported`), Form 990 Part IX line 2 domestic individual grants (surfaced as `domestic_individual_grants_reported`), Form 990-PF future-approved grants (`GrantOrContriApprvForFutGrp`), earlier return years, and reverse donor lookups.
+Sort by combined amount descending in stable XML order. Match `recipient` against actual names and `purpose` against purposes or assistance types. Both filters ignore case and blanks. Slice the matches by zero-based `offset` and positive `limit` (default 50, clamp above 3,000 with notice). The next offset advances by the returned row count.
+
+Keep the reported city, state or province, and country on 990-PF rows. The `RecipientPersonNm` element can hold a charity or an individual. Neither name field determines whether to omit the locality. Never read street addresses or postal codes.
 
 **Annotations:** `readOnlyHint: true, idempotentHint: true`
 
@@ -500,14 +512,14 @@ Both `field_name` and a plain-English `note` are included in the output so downs
 | Filing | list all filings for org | `GET /organizations/{ein}.json` (nested) |
 | Grant | list itemized grants from newest e-file | `GET /organizations/{ein}.json` + IRS byte-range XML |
 
-The API has only two endpoints. `nonprofit_get_organization` and `nonprofit_get_filings` both call the same endpoint; the service layer makes one HTTP request and splits the response. The tool distinction is about what the agent is trying to do: profile lookup vs. filing history.
+ProPublica has two endpoints. Each call to `nonprofit_get_organization`, `nonprofit_get_filings` or `nonprofit_get_grants` makes its own lookup against the same organization endpoint and reads the part it needs.
 
 ---
 
 ## Design Decisions
 
-**1. Two tools on one upstream endpoint**
-`nonprofit_get_organization` and `nonprofit_get_filings` both call `GET /organizations/{ein}.json`. The response contains both `organization` (profile) and `filings_with_data` (array). Splitting into two tools is correct: profile lookup and filing history are distinct agent intents. The service method fetches once; both tools call the same service method and each extract what they need. This is more honest than either forcing the agent to call one tool to get data it doesn't want, or silently including filing arrays in the profile response.
+**1. Separate profile, history and grant lookups**
+Callers can request current profile data, historical extracts or itemized grants independently. Only grant queries and opt-in profile detail need the IRS XML service.
 
 **2. Normalize NTEE letters to upstream groups**
 The upstream `ntee[id]` accepts numbered groups. A full code such as `K31` selects the same group as its initial letter. The request and echoed filter use A→1, B→2, C–D→3, E–H→4, I–P→5, Q→6, R–W→7, X→8, Y→9, Z→10. Compare individual `ntee_code` values for narrower peer sets.
@@ -552,7 +564,7 @@ Search → profile → filings supplies the data, but diligence also requires id
 The `data_source` field from the API carries ProPublica + IRS attribution text. Every tool passes it through in the output and renders it in `format()`. ProPublica asks for courtesy credit; surfacing it in `format()` text ensures it reaches both `structuredContent` (Claude Code) and `content[]` (Claude Desktop) clients.
 
 **10. The state filter is validated before the request, not after**
-ProPublica honors `state[id]` only on an exact match against a real postal code. Lowercase (`wa`), title-case (`Wa`), and a syntactically valid but nonexistent code (`XX`) are all answered with HTTP 200 and the **unfiltered national result set** — a plausible-looking wrong answer, not an error. The server trims and normalizes state/territory names and postal codes before requesting, retaining military codes, freely associated states, and `ZZ`. Unrecognized values fail before an upstream request.
+ProPublica honors `state[id]` only on an exact match against a real postal code. Lowercase (`wa`), title-case (`Wa`), and a syntactically valid but nonexistent code (`XX`) are all answered with HTTP 200 and the **unfiltered national result set** — a plausible-looking wrong answer, not an error. An empty or whitespace-only state leaves the headquarters filter unset. The server trims and normalizes state/territory names and postal codes before requesting, retaining military codes, freely associated states, and `ZZ`. Unrecognized values fail before an upstream request.
 
 The rejection lives in the handler rather than the input schema deliberately. The MCP SDK validates tool arguments against the Zod input schema *before* the registered handler runs, so a `.regex()` / `.refine()` / `z.enum()` rejection surfaces as a raw JSON-RPC `-32602` carrying the SDK's generic message — never reaching `ctx.fail`, the tool's `errors[]` contract, or its recovery hint. Validating in the handler keeps the failure inside the typed error path, where the caller gets `invalid_state` plus an actionable next step.
 
@@ -569,7 +581,7 @@ The labels stay distinct per condition, because the nulls mean different things 
 | Label | Meaning |
 |:------|:--------|
 | `Not applied` | A filter the caller did not supply |
-| `Not on record` | A value the IRS Business Master File does not carry for this org |
+| `Not on record` | Missing BMF data or a missing recipient location |
 | `Not classified` | No IRS classification code on record — an absent NTEE code or 501(c) subsection |
 | `Not extracted` | A figure ProPublica did not pull from a filing that carries it |
 | `Not reported` | A figure the organization left blank on the filing |
@@ -578,7 +590,6 @@ The labels stay distinct per condition, because the nulls mean different things 
 | `Not provided` | A ProPublica record field the API left empty (`updated`) |
 | `Not yet available for this period` | A `pdf_url` the IRS has not published yet (Decision 6) |
 | `Not available` | A value or link unavailable because ProPublica or IRS e-file XML did not provide it (e.g., `latest_object_id`, `latest_full_text_url`, or unavailable e-file fields) |
-| `Not disclosed` | Location fields intentionally omitted on Form 990-PF individual grant rows |
 | `Unknown` | A state that cannot be determined from the upstream marker (e.g., `in_current_bmf` / `bmf_date` for non-BMF backfills such as `xml_backfill`, or `prior_years_undistributed_income` when the upstream flag is absent or unrecognized) |
 
 `Not on record` and `Not reported` are the pair most easily conflated, so the boundary is the source: anything read from the Business Master File that the IRS never recorded is `Not on record`, and `Not reported` is reserved for a figure an organization left blank on a *filing*, where the enclosing section header already names which filing. Naming an org's own omission on a due-diligence surface is a claim about the org, so it is not applied to values the IRS simply never captured.
@@ -590,7 +601,7 @@ The form type picks the label where it decides the meaning: null `program_servic
 ## Known Limitations
 
 - **Data lag:** 990 filings are annual and IRS processing adds further delay. The most recent `tax_prd_yr` is typically 1–2 years behind the current year. The tools surface `tax_prd_yr` or `tax_period_end` prominently; agents must not present these figures as current.
-- **Historical e-file detail stays with the source return:** Opt-in `nonprofit_get_organization({ include_return_detail: true })` and `nonprofit_get_grants` read the **newest** IRS e-file XML (`latest_object_id`) for Form 990 functional expenses (`program_expense_ratio`), named officer pay (990/990-EZ/990-PF), and itemized grants (990 Schedule I / 990-PF Part XIV). Earlier return years in `nonprofit_get_filings` still rely on ProPublica's extracts (where `program_expense_ratio` stays null, officer pay is aggregate or omitted on 990-EZ, and grants are not itemized) and period-specific PDFs.
+- **Historical e-file detail stays with the source return:** Opt-in `nonprofit_get_organization({ include_return_detail: true })` and `nonprofit_get_grants` read the **newest** IRS e-file XML (`latest_object_id`) for Form 990 functional expenses (`program_expense_ratio`), reported compensation (990/990-EZ/990-PF), grants (990 Schedules I and F, 990-PF paid grants) and the 990-EZ grant total. Earlier return years in `nonprofit_get_filings` still rely on ProPublica's extracts (where `program_expense_ratio` stays null, officer pay is aggregate or omitted on 990-EZ, and grants are not itemized) and period-specific PDFs.
 - **Incomplete filing coverage:** Form 990-N e-Postcards are outside this filing history. Other filing exemptions and coverage gaps can also leave an organization with no returns here. BMF codes and `in_current_bmf` contextualize the result without establishing current exemption or the cause of an absent return; an unknown EIN remains `not_found`.
 - **No reverse donor lookup or bulk EIN list:** `nonprofit_get_grants` lists grants *made by* an organization on its newest return ("who funds this organization?" requires indexing all filings). Neither upstream exposes a batch EIN endpoint.
 - **Search results beyond 10,000 are unreachable:** ProPublica refuses any page whose result offset reaches 10,000, so pages above 399 cannot be fetched at all (see Decision 7). `nonprofit_search_organizations` reports this as `pagination_ceiling` and directs the caller to narrow the query; there is no workaround that walks past the ceiling.
